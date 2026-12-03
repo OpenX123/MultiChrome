@@ -95,7 +95,7 @@ jobs:
           assets=(MultiChrome-win-x64-setup.exe MultiChrome-win-x64-portable.zip SHA256SUMS.txt)
           latest=true
           if ! current_tag=$(gh release view --json tagName --jq .tagName); then
-            [[ $(gh release list --limit 1 --json tagName --jq length) == 0 ]]
+            [[ $(gh release list --limit 1 --exclude-drafts --exclude-pre-releases --json tagName --jq length) == 0 ]]
           fi
           if [[ $current_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $current_tag != "$RELEASE_TAG" ]] &&
              [[ $(printf '%s\n' "$current_tag" "$RELEASE_TAG" | sort -V | tail -n 1) == "$current_tag" ]]; then
@@ -103,7 +103,7 @@ jobs:
           fi
           if [[ $(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null) == true ]]; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --draft=false "--latest=$latest"
+            gh release edit "$RELEASE_TAG" --draft=false --prerelease=false "--latest=$latest"
           else
             notes=$(cat <<'EOF'
           ## Windows x64 下载

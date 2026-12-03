@@ -42,7 +42,7 @@ New-Item -ItemType Directory -Path $smoke | Out-Null
 if (-not $UseReleaseInstaller) {
     $product = "MultiChrome installer test $runId"
     $mutexName = "local.chromedesk.installer-test-$runId"
-    $setup = Join-Path $smoke 'setup.exe'
+    $setup = Join-Path $smoke 'MultiChrome-smoke-installer.exe'
     if (-not $MakeNsis) {
         $MakeNsis = Join-Path $stage 'nsis-3.13\Bin\makensis.exe'
     }
