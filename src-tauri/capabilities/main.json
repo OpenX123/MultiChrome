@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "本地管理窗口及文件选择器",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-save"]
+}

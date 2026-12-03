@@ -1,0 +1,131 @@
+name: Build and release Windows x64
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Set up stable Rust
+        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+
+      - name: Check release version
+        if: github.ref_type == 'tag'
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Expected a release tag such as v0.2.1, got $tag."
+          }
+          $tauri = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
+          $npm = Get-Content -Raw package.json | ConvertFrom-Json
+          $cargoJson = cargo metadata --locked --manifest-path src-tauri/Cargo.toml --format-version 1 --no-deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cargo = $cargoJson | ConvertFrom-Json
+          $version = $tag.Substring(1)
+          if ($tauri.version -cne $version -or $npm.version -cne $version -or $cargo.packages[0].version -cne $version) {
+            throw "The tag $tag must match the versions in tauri.conf.json, package.json and Cargo.toml."
+          }
+
+      - name: Install frontend dependencies
+        run: npm.cmd ci
+
+      - name: Install cargo-about
+        run: |
+          $tool = 'cargo-about-0.9.3-x86_64-pc-windows-msvc'
+          $archive = Join-Path $env:RUNNER_TEMP "$tool.tar.gz"
+          $url = "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$tool.tar.gz"
+          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 3
+          $expected = '9E2942533EF1C592C4A70BDB384CAE1550A3F5FC9AE40379B6662E3D2F16FE02'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $expected) {
+            throw 'cargo-about download failed SHA-256 verification.'
+          }
+          tar -xzf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Join-Path $env:RUNNER_TEMP $tool | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Generate Rust dependency notices
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/generate-rust-licenses.ps1
+
+      - name: Build frontend, desktop app and offline installer
+        run: npm.cmd run tauri -- build --ci --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.release.conf.json -- --locked
+
+      - name: Run Rust release tests
+        run: cargo test --locked --release --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --features custom-protocol --lib
+
+      - name: Package Windows downloads
+        run: ./scripts/package-windows.ps1
+
+      - name: Upload Windows downloads
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: MultiChrome-win-x64
+          path: |
+            artifacts/win-x64/MultiChrome-win-x64-offline-setup.exe
+            artifacts/win-x64/MultiChrome-win-x64-portable.zip
+            artifacts/win-x64/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+    steps:
+      - name: Download verified Windows build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: MultiChrome-win-x64
+          path: release
+
+      - name: Publish Windows downloads
+        working-directory: release
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          assets=(MultiChrome-win-x64-offline-setup.exe MultiChrome-win-x64-portable.zip SHA256SUMS.txt)
+          if [[ $(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null) == true ]]; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$RELEASE_TAG" --draft=false
+          else
+            notes=$(cat <<'EOF'
+          ## Windows x64 下载
+
+          - 离线安装包 `MultiChrome-win-x64-offline-setup.exe` 内置 WebView2 Evergreen 独立安装程序。
+          - 便携版 `MultiChrome-win-x64-portable.zip` 解压后运行 `MultiChrome.exe`，需要电脑已安装 WebView2 Evergreen。
+          - `SHA256SUMS.txt` 提供两个下载文件的 SHA-256 校验值。
+          EOF
+            )
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --verify-tag --title "MultiChrome $RELEASE_TAG" --notes "$notes" --generate-notes
+          fi

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MultiChrome Rust dependency licenses</title>
+<style>
+  body { font: 1rem/1.5 system-ui, sans-serif; max-width: 70ch; margin: 2rem auto; padding: 0 1rem }
+  pre { font: .875rem/1.5 monospace; white-space: pre-wrap; overflow-wrap: anywhere }
+</style>
+<h1>MultiChrome Rust dependency licenses</h1>
+<p>The full source code of each listed crate is available from crates.io under its license. For MPL-2.0 crates, use the linked source archive for the exact version shipped with MultiChrome.</p>
+<p>Microsoft distributes the WebView2 Loader and Evergreen Runtime separately under Microsoft's terms. See the <a href="https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution">Microsoft WebView2 distribution documentation</a>.</p>
+{{#each licenses}}
+<section>
+  <h2>{{name}} ({{id}})</h2>
+  <ul>
+    {{#each used_by}}
+      {{#unless (eq crate.name "multichrome")}}
+      <li>{{crate.name}} {{crate.version}} · <a href="https://static.crates.io/crates/{{crate.name}}/{{crate.name}}-{{crate.version}}.crate">Source archive</a></li>
+      {{/unless}}
+    {{/each}}
+  </ul>
+  <pre>{{text}}</pre>
+</section>
+{{/each}}
+</html>

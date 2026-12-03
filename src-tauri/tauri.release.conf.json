@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "../dist/third-party-frontend.md": "third-party-frontend.md",
+      "gen/licenses/third-party-rust.html": "third-party-rust.html"
+    }
+  }
+}

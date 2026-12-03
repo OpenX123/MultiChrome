@@ -1,0 +1,43 @@
+[package]
+name = "multichrome"
+version = "0.2.1"
+edition = "2024"
+license = "MIT"
+description = "Windows Chrome environment manager"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-single-instance"]
+custom-protocol = ["desktop", "tauri/custom-protocol"]
+
+[[bin]]
+name = "MultiChrome"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "9.9", default-features = false, features = ["aes-crypto", "deflate-flate2-zlib-rs"] }
+tauri = { version = "2", optional = true, features = ["tray-icon"] }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-single-instance = { version = "2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+wmi = "0.18"
+tungstenite = "0.28"
+windows = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",
+  "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock",
+  "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com",
+  "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_HiDpi",
+  "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"
+] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

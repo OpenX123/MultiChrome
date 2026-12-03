@@ -1,0 +1,486 @@
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+mod accounts;
+#[cfg(test)]
+mod tests;
+
+pub use accounts::{AccountRecord, account_id};
+use accounts::{put_account, read_accounts};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Environment {
+    pub id: String,
+    pub name: String,
+    pub chrome_exe_path: String,
+    pub user_data_dir: String,
+    pub launch_profile_dir: Option<String>,
+    pub group_id: Option<String>,
+    pub manual_account_label: Option<String>,
+    pub last_used_at: Option<u64>,
+    pub binding_required: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Group {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub theme: String,
+    pub concurrency: usize,
+    pub restore_on_start: bool,
+    pub default_rows: u32,
+    pub default_columns: u32,
+    pub minimize_to_tray: bool,
+    pub enhanced_management: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: "system".into(),
+            concurrency: 2,
+            restore_on_start: false,
+            default_rows: 2,
+            default_columns: 2,
+            minimize_to_tray: false,
+            enhanced_management: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(self.theme.as_str(), "system" | "light" | "dark")
+            || !(1..=8).contains(&self.concurrency)
+            || !(1..=12).contains(&self.default_rows)
+            || !(1..=12).contains(&self.default_columns)
+        {
+            return Err("主题、启动并发数或窗口布局设置无效".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub id: String,
+    pub name: String,
+    pub created_at: u64,
+    pub kind: String,
+    pub layouts: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub pages: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Config {
+    pub environments: Vec<Environment>,
+    pub groups: Vec<Group>,
+    pub settings: Settings,
+    pub snapshots: Vec<Snapshot>,
+    #[serde(default)]
+    pub accounts: Vec<AccountRecord>,
+}
+
+impl Config {
+    pub fn exportable(mut self) -> Self {
+        for snapshot in &mut self.snapshots {
+            snapshot.pages.clear();
+            for layout in snapshot.layouts.values_mut() {
+                if let Some(windows) = layout.as_array_mut() {
+                    for window in windows {
+                        if let Some(fields) = window.as_object_mut() {
+                            if let Some(title) = fields
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|title| !title.is_empty())
+                            {
+                                let digest = format!("{:x}", Sha256::digest(title.as_bytes()));
+                                fields.insert("titleDigest".into(), Value::String(digest));
+                            }
+                            fields.insert("handle".into(), Value::String(String::new()));
+                            fields.insert("title".into(), Value::String(String::new()));
+                        }
+                    }
+                }
+            }
+        }
+        self
+    }
+}
+
+pub struct Store(Connection);
+
+fn err(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<String, String> {
+    serde_json::to_string(value).map_err(err)
+}
+
+fn decode<T: DeserializeOwned>(value: &str) -> Result<T, String> {
+    serde_json::from_str(value).map_err(err)
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn root_key(path: &str) -> String {
+    path.trim_end_matches(['/', '\\'])
+        .replace('/', "\\")
+        .to_lowercase()
+}
+
+fn read_rows<T: DeserializeOwned>(conn: &Connection, sql: &str) -> Result<Vec<T>, String> {
+    let mut stmt = conn.prepare(sql).map_err(err)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(err)?;
+    rows.map(|row| decode(&row.map_err(err)?)).collect()
+}
+
+fn read_setting<T: DeserializeOwned>(conn: &Connection, key: &str) -> Result<Option<T>, String> {
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    payload.map(|data| decode(&data)).transpose()
+}
+
+fn write_setting<T: Serialize>(conn: &Connection, key: &str, value: &T) -> Result<(), String> {
+    conn.execute("INSERT INTO settings VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        params![key, encode(value)?]).map_err(err)?;
+    Ok(())
+}
+
+fn validate_group(conn: &Connection, group_id: Option<&str>) -> Result<(), String> {
+    if let Some(group_id) = group_id {
+        let found = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM groups WHERE id = ?1)",
+                [group_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(err)?;
+        if !found {
+            return Err("指定分组不存在".into());
+        }
+    }
+    Ok(())
+}
+
+fn put_environment(conn: &Connection, value: &Environment) -> Result<(), String> {
+    if value.id.is_empty()
+        || value.name.trim().is_empty()
+        || !Path::new(&value.user_data_dir).is_absolute()
+    {
+        return Err("环境需要有效的名称、ID 和数据根目录".into());
+    }
+    validate_group(conn, value.group_id.as_deref())?;
+    let key = root_key(&value.user_data_dir);
+    let conflict = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM environments WHERE root_key = ?1 AND id <> ?2)",
+            params![key, value.id],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(err)?;
+    if conflict {
+        return Err("该 Chrome 数据目录已登记".into());
+    }
+    conn.execute("INSERT INTO environments VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET root_key = excluded.root_key, payload = excluded.payload",
+        params![value.id, key, encode(value)?]).map_err(err)?;
+    Ok(())
+}
+
+fn put_group(conn: &Connection, value: &Group) -> Result<(), String> {
+    if value.id.is_empty()
+        || value.name.trim().is_empty()
+        || value.color.len() != 7
+        || !value.color.starts_with('#')
+        || !value.color[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("分组需要名称和有效的颜色".into());
+    }
+    conn.execute("INSERT INTO groups VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+        params![value.id, encode(value)?]).map_err(err)?;
+    Ok(())
+}
+
+fn put_snapshot(conn: &Connection, value: &Snapshot) -> Result<(), String> {
+    let timestamp = i64::try_from(value.created_at).map_err(|_| "快照时间超出范围")?;
+    conn.execute("INSERT INTO workspace_snapshots VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, created_at = excluded.created_at, payload = excluded.payload",
+        params![value.id, value.kind, timestamp, encode(value)?]).map_err(err)?;
+    conn.execute(
+        "DELETE FROM workspace_snapshots WHERE kind = 'auto' AND id NOT IN
+        (SELECT id FROM workspace_snapshots WHERE kind = 'auto' ORDER BY created_at DESC LIMIT 20)",
+        [],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+fn read_config(conn: &Connection) -> Result<Config, String> {
+    Ok(Config {
+        environments: read_rows(conn, "SELECT payload FROM environments ORDER BY rowid")?,
+        groups: read_rows(conn, "SELECT payload FROM groups ORDER BY rowid")?,
+        snapshots: read_rows(
+            conn,
+            "SELECT payload FROM workspace_snapshots ORDER BY created_at DESC",
+        )?,
+        settings: read_setting(conn, "preferences")?.unwrap_or_default(),
+        accounts: read_accounts(conn)?,
+    })
+}
+
+fn apply_config(conn: &Connection, config: &Config) -> Result<(), String> {
+    config.settings.validate()?;
+    for group in &config.groups {
+        put_group(conn, group)?;
+    }
+    for environment in &config.environments {
+        put_environment(conn, environment)?;
+    }
+    for account in &config.accounts {
+        put_account(conn, account, true)?;
+    }
+    for snapshot in &config.snapshots {
+        put_snapshot(conn, snapshot)?;
+    }
+    write_setting(conn, "preferences", &config.settings)
+}
+
+impl Store {
+    pub fn at(path: impl AsRef<Path>) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(err)?;
+        conn.execute_batch("
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            BEGIN;
+            CREATE TABLE IF NOT EXISTS environments (
+                id TEXT PRIMARY KEY NOT NULL, root_key TEXT UNIQUE NOT NULL, payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS groups (id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY NOT NULL,
+                user_data_dir TEXT NOT NULL,
+                profile_directory TEXT NOT NULL,
+                group_id TEXT REFERENCES groups(id) ON DELETE SET NULL,
+                archived INTEGER NOT NULL CHECK (archived IN (0, 1)),
+                last_opened_at INTEGER CHECK (last_opened_at >= 0),
+                sort_order INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS workspace_snapshots (
+                id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL, payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS operation_logs (
+                id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, label TEXT NOT NULL, state TEXT NOT NULL,
+                completed INTEGER NOT NULL, total INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY NOT NULL, value_json TEXT NOT NULL);
+            PRAGMA user_version = 2;
+            COMMIT;
+        ").map_err(err)?;
+        Ok(Self(conn))
+    }
+
+    pub fn config(&mut self) -> Result<Config, String> {
+        let transaction = self.0.transaction().map_err(err)?;
+        let data = read_config(&transaction)?;
+        transaction.commit().map_err(err)?;
+        Ok(data)
+    }
+
+    pub fn put_environment(&mut self, value: &Environment) -> Result<(), String> {
+        put_environment(&self.0, value)
+    }
+
+    pub fn account_records(&self) -> Result<Vec<AccountRecord>, String> {
+        read_accounts(&self.0)
+    }
+
+    pub fn put_accounts(&mut self, records: &[AccountRecord]) -> Result<(), String> {
+        let tx = self.0.transaction().map_err(err)?;
+        for record in records {
+            put_account(&tx, record, false)?;
+        }
+        tx.commit().map_err(err)
+    }
+
+    pub fn remove_environments(&mut self, ids: &[String]) -> Result<(), String> {
+        let tx = self.0.transaction().map_err(err)?;
+        for id in ids {
+            tx.execute("DELETE FROM environments WHERE id = ?1", [id])
+                .map_err(err)?;
+        }
+        tx.commit().map_err(err)
+    }
+
+    pub fn put_group(&mut self, value: &Group) -> Result<(), String> {
+        put_group(&self.0, value)
+    }
+
+    pub fn remove_group(&mut self, id: &str) -> Result<(), String> {
+        let tx = self.0.transaction().map_err(err)?;
+        let environments: Vec<Environment> = read_rows(&tx, "SELECT payload FROM environments")?;
+        for mut environment in environments
+            .into_iter()
+            .filter(|env| env.group_id.as_deref() == Some(id))
+        {
+            environment.group_id = None;
+            put_environment(&tx, &environment)?;
+        }
+        tx.execute("DELETE FROM groups WHERE id = ?1", [id])
+            .map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
+    pub fn move_environments(
+        &mut self,
+        ids: &[String],
+        group_id: Option<String>,
+    ) -> Result<(), String> {
+        let tx = self.0.transaction().map_err(err)?;
+        for id in ids {
+            let payload: String = tx
+                .query_row(
+                    "SELECT payload FROM environments WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            let mut environment: Environment = decode(&payload)?;
+            environment.group_id = group_id.clone();
+            put_environment(&tx, &environment)?;
+        }
+        tx.commit().map_err(err)
+    }
+
+    pub fn settings(&self) -> Result<Settings, String> {
+        Ok(read_setting(&self.0, "preferences")?.unwrap_or_default())
+    }
+
+    pub fn put_settings(&mut self, settings: &Settings) -> Result<(), String> {
+        settings.validate()?;
+        write_setting(&self.0, "preferences", settings)
+    }
+
+    pub fn put_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), String> {
+        let tx = self.0.transaction().map_err(err)?;
+        put_snapshot(&tx, snapshot)?;
+        tx.commit().map_err(err)
+    }
+
+    pub fn import_config(&mut self, config: &Config) -> Result<(), String> {
+        self.commit_config(config, false)
+    }
+
+    pub fn validate_import(&mut self, config: &Config) -> Result<(), String> {
+        let tx = self.0.transaction().map_err(err)?;
+        apply_config(&tx, config)?;
+        tx.rollback().map_err(err)
+    }
+
+    pub fn commit_config(&mut self, config: &Config, finish_restore: bool) -> Result<(), String> {
+        let tx = self.0.transaction().map_err(err)?;
+        write_setting(&tx, "before_import", &read_config(&tx)?)?;
+        apply_config(&tx, config)?;
+        if finish_restore {
+            tx.execute("DELETE FROM settings WHERE key = 'pending_restore'", [])
+                .map_err(err)?;
+        }
+        tx.commit().map_err(err)
+    }
+
+    pub fn rollback_config(&mut self) -> Result<(), String> {
+        let tx = self.0.transaction().map_err(err)?;
+        let mut prior: Config =
+            read_setting(&tx, "before_import")?.ok_or("没有可回退的导入记录")?;
+        let mut archived: BTreeMap<_, _> = read_accounts(&tx)?
+            .into_iter()
+            .filter(|record| record.archived)
+            .map(|record| (record.id.clone(), record))
+            .collect();
+        for record in &mut prior.accounts {
+            if archived.remove(&record.id).is_some() {
+                record.archived = true;
+            }
+        }
+        for mut record in archived.into_values() {
+            if record
+                .group_id
+                .as_ref()
+                .is_some_and(|id| prior.groups.iter().all(|group| &group.id != id))
+            {
+                record.group_id = None;
+            }
+            prior.accounts.push(record);
+        }
+        tx.execute_batch(
+            "DELETE FROM environments; DELETE FROM accounts; DELETE FROM groups; DELETE FROM workspace_snapshots;",
+        )
+        .map_err(err)?;
+        apply_config(&tx, &prior)?;
+        tx.execute("DELETE FROM settings WHERE key = 'before_import'", [])
+            .map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
+    pub fn pending_restore(&self) -> Result<Option<Value>, String> {
+        read_setting(&self.0, "pending_restore")
+    }
+
+    pub fn set_pending_restore(&mut self, record: Option<&Value>) -> Result<(), String> {
+        if let Some(record) = record {
+            return write_setting(&self.0, "pending_restore", record);
+        }
+        self.0
+            .execute("DELETE FROM settings WHERE key = 'pending_restore'", [])
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn log_job(
+        &mut self,
+        label: &str,
+        state: &str,
+        completed: usize,
+        total: usize,
+    ) -> Result<(), String> {
+        self.0.execute("INSERT INTO operation_logs (created_at,label,state,completed,total) VALUES (?1,?2,?3,?4,?5)",
+            params![now() as i64, label, state, completed as i64, total as i64]).map_err(err)?;
+        self.0
+            .execute(
+                "DELETE FROM operation_logs WHERE id < (SELECT max(id) - 500 FROM operation_logs)",
+                [],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+}
