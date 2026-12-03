@@ -6,25 +6,29 @@ use crate::{
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 impl Core {
-    pub(super) fn start_refresh(self: &Arc<Self>) {
+    #[cfg(any(feature = "desktop", feature = "native-ui"))]
+    pub(super) fn start_refresh(self: &Arc<Self>, restore_on_start: bool) {
         let core = Arc::clone(self);
         std::thread::spawn(move || {
             let _ = core.scan();
-            let restore = core.store.lock().unwrap().config().ok().and_then(|config| {
-                config
-                    .settings
-                    .restore_on_start
-                    .then(|| config.snapshots.first().map(|snapshot| snapshot.id.clone()))
-                    .flatten()
-            });
+            let restore = restore_on_start
+                .then(|| core.store.lock().unwrap().config().ok())
+                .flatten()
+                .and_then(|config| {
+                    config
+                        .settings
+                        .restore_on_start
+                        .then(|| config.snapshots.first().map(|snapshot| snapshot.id.clone()))
+                        .flatten()
+                });
             if let Some(id) = restore {
                 let _guard = core.gate.lock().unwrap();
-                if !core.working.load(Ordering::Acquire) {
+                if !core.busy() {
                     let _ = core.restore_snapshot(&id);
                 }
             }
@@ -34,7 +38,7 @@ impl Core {
                 let _ = core.scan();
                 if checkpoint.elapsed() >= Duration::from_secs(30) {
                     if let Ok(_guard) = core.gate.try_lock() {
-                        if !core.working.load(Ordering::Acquire) {
+                        if !core.busy() {
                             let _ = core.capture("自动工作区", "auto", false);
                             checkpoint = Instant::now();
                         }

@@ -277,6 +277,29 @@ fn apply_config(conn: &Connection, config: &Config) -> Result<(), String> {
 }
 
 impl Store {
+    #[cfg(feature = "native-ui")]
+    pub(crate) fn backup_for_update(&self, directory: &Path) -> Result<std::path::PathBuf, String> {
+        std::fs::create_dir_all(directory).map_err(err)?;
+        let snapshot = tempfile::Builder::new()
+            .prefix("before-update-")
+            .suffix(".sqlite3")
+            .tempfile_in(directory)
+            .map_err(err)?
+            .into_temp_path();
+        let path = snapshot.to_str().ok_or("数据库备份路径无法表示为 UTF-8")?;
+        self.0.execute("VACUUM INTO ?1", [path]).map_err(err)?;
+        {
+            let database = Connection::open_with_flags(&snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(err)?;
+            let result: String = database.query_row("PRAGMA integrity_check", [], |row| row.get(0)).map_err(err)?;
+            if result != "ok" {
+                return Err(result);
+            }
+        }
+        std::fs::File::options().write(true).open(&snapshot).and_then(|file| file.sync_all()).map_err(err)?;
+        snapshot.keep().map_err(err)
+    }
+
     pub fn at(path: impl AsRef<Path>) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(err)?;
         conn.execute_batch("
@@ -308,6 +331,66 @@ impl Store {
             COMMIT;
         ").map_err(err)?;
         Ok(Self(conn))
+    }
+
+    #[cfg(feature = "account-preview")]
+    pub(crate) fn account_preview_snapshot(path: &Path) -> Result<Self, String> {
+        let mut preview = Self::at(":memory:")?;
+        if !path.try_exists().map_err(err)? {
+            return Ok(preview);
+        }
+
+        let mut source =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(err)?;
+        let source = source.transaction().map_err(err)?;
+        let has_accounts = source
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'accounts')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(err)?;
+        let config = Config {
+            environments: read_rows(&source, "SELECT payload FROM environments ORDER BY rowid")?,
+            groups: read_rows(&source, "SELECT payload FROM groups ORDER BY rowid")?,
+            settings: read_setting(&source, "preferences")?.unwrap_or_default(),
+            accounts: if has_accounts {
+                read_accounts(&source)?
+            } else {
+                Vec::new()
+            },
+            ..Config::default()
+        };
+        source.commit().map_err(err)?;
+
+        let target = preview.0.transaction().map_err(err)?;
+        apply_config(&target, &config)?;
+        target.commit().map_err(err)?;
+        Ok(preview)
+    }
+
+    #[cfg(feature = "native-ui")]
+    pub(crate) fn compact_mode(&self) -> Result<bool, String> {
+        Ok(read_setting(&self.0, "gpuiCompact")?.unwrap_or(false))
+    }
+
+    #[cfg(feature = "native-ui")]
+    pub(crate) fn save_compact_mode(&self, compact: bool) -> Result<(), String> {
+        write_setting(&self.0, "gpuiCompact", &compact)
+    }
+
+    #[cfg(feature = "native-ui")]
+    pub(crate) fn account_sort_mode(&self) -> Result<String, String> {
+        Ok(read_setting(&self.0, "gpuiAccountSort")?.unwrap_or_else(|| "name".into()))
+    }
+
+    #[cfg(feature = "native-ui")]
+    pub(crate) fn save_account_sort_mode(&self, mode: &str) -> Result<(), String> {
+        if !matches!(mode, "name" | "domain" | "recent" | "manual") {
+            return Err("未知的账号排序方式".into());
+        }
+        write_setting(&self.0, "gpuiAccountSort", &mode)
     }
 
     pub fn config(&mut self) -> Result<Config, String> {
@@ -482,5 +565,63 @@ impl Store {
             )
             .map_err(err)?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "account-preview"))]
+mod account_preview_tests {
+    use super::*;
+
+    #[test]
+    fn account_preview_reads_committed_wal_without_writing_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.sqlite3");
+        let profile_root = directory.path().join("profiles");
+        let mut source = Store::at(&path).unwrap();
+        source
+            .put_group(&Group {
+                id: "work".into(),
+                name: "工作".into(),
+                color: "#64748b".into(),
+            })
+            .unwrap();
+        let record = AccountRecord {
+            id: account_id(&profile_root, "Profile 1"),
+            user_data_dir: profile_root.to_string_lossy().into_owned(),
+            profile_directory: "Profile 1".into(),
+            group_id: Some("work".into()),
+            archived: false,
+            last_opened_at: None,
+            sort_order: None,
+        };
+        source.put_accounts(&[record]).unwrap();
+        let wal = directory.path().join("test.sqlite3-wal");
+        assert!(wal.is_file());
+        let original = std::fs::read(&path).unwrap();
+        let original_wal = std::fs::read(&wal).unwrap();
+
+        let mut preview = Store::account_preview_snapshot(&path).unwrap();
+        let config = preview.config().unwrap();
+        assert_eq!(config.groups[0].name, "工作");
+        assert_eq!(config.accounts[0].group_id.as_deref(), Some("work"));
+        let mut account = config.accounts.into_iter().next().unwrap();
+        account.last_opened_at = Some(1234);
+        preview.put_accounts(&[account]).unwrap();
+        assert_eq!(
+            preview.account_records().unwrap()[0].last_opened_at,
+            Some(1234)
+        );
+        assert_eq!(source.account_records().unwrap()[0].last_opened_at, None);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(wal).unwrap(), original_wal);
+    }
+
+    #[test]
+    fn account_preview_does_not_create_a_missing_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing.sqlite3");
+        let preview = Store::account_preview_snapshot(&path).unwrap();
+        assert!(preview.account_records().unwrap().is_empty());
+        assert!(!path.exists());
     }
 }

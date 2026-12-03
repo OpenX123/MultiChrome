@@ -5,6 +5,7 @@ export type Status = 'stopped' | 'starting' | 'running' | 'background' | 'closin
 export type Action = 'start' | 'close' | 'focus' | 'forceClose'
 export type Theme = 'system' | 'light' | 'dark'
 export type JobState = 'queued' | 'running' | 'completed' | 'succeeded' | 'success' | 'done' | 'failed' | 'cancelled' | 'canceled' | 'partial' | 'skipped' | 'pending'
+export type BackupMode = 'full' | 'compact'
 export interface Profile { name?: string | null; email?: string | null; directory: string; avatarUrl?: string | null }
 export interface BrowserWindow { handle: string; title: string; bounds?: { x: number; y: number; width: number; height: number } }
 export interface EnvironmentDraft {
@@ -56,7 +57,13 @@ export interface Settings {
   minimizeToTray?: boolean; enhancedManagement?: boolean
 }
 export interface Snapshot { id: string; name: string; createdAt: string | number; environmentCount?: number }
-export interface JobItem { id: string; name: string; state: JobState; message?: string | null }
+export interface BackupProgress {
+  phase: 'scanning' | 'writing' | 'verifying' | 'checkingSource'
+  bytes: number
+  totalBytes: number | null
+  files: number | null
+}
+export interface JobItem { id: string; name: string; state: JobState; message?: string | null; progress?: BackupProgress | null }
 export interface Job { id: string; label: string; total: number; completed: number; state: JobState; items: JobItem[] }
 export interface AppState {
   accounts: Account[]
@@ -82,7 +89,7 @@ export interface Candidate {
   profiles?: Profile[]
 }
 export interface BackupPreview {
-  kind: string
+  kind: 'config' | BackupMode
   version?: number
   encrypted?: boolean
   createdAt: string | number
@@ -109,8 +116,9 @@ type Request =
   | { type: 'arrange'; ids: string[]; rows: number; columns: number; monitorId?: string }
   | { type: 'saveSettings'; settings: Settings }
   | { type: 'saveSnapshot'; name: string }
-  | { type: 'estimateBackup'; ids: string[]; path?: string }
-  | { type: 'exportBackup'; path: string; password?: string; ids?: string[]; closeRunning?: boolean; reopen?: boolean }
+  | { type: 'estimateBackup'; ids: string[]; mode?: BackupMode }
+  | { type: 'backupDestinationSpace'; path: string }
+  | { type: 'exportBackup'; path: string; password?: string; ids?: string[]; mode?: BackupMode; closeRunning?: boolean; reopen?: boolean }
   | { type: 'inspectBackup'; path: string; password?: string }
   | { type: 'restoreBackup'; path: string; password?: string; importConfig: boolean; destinations: { id: string; path: string }[] }
 
@@ -170,4 +178,24 @@ export function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes} B`
   const power = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), 4)
   return `${(bytes / 1024 ** power).toLocaleString('zh-CN', { maximumFractionDigits: 1 })} ${['B', 'KB', 'MB', 'GB', 'TB'][power]}`
+}
+
+const backupPhases: Record<BackupProgress['phase'], string> = {
+  scanning: '扫描源数据', writing: '写入 ZIP', verifying: '校验 ZIP', checkingSource: '复查源数据',
+}
+
+export function backupProgress(job: Job) {
+  if (job.state !== 'running') return
+  const progress = job.items.find(item => item.state === 'running' && item.progress)?.progress
+  if (!progress) return
+  const { phase, bytes, totalBytes, files } = progress
+  const label = backupPhases[phase]
+  if (totalBytes != null && totalBytes > 0) {
+    const percent = Math.floor(100 * Math.min(bytes, totalBytes) / totalBytes)
+    return { label, percent, detail: `${formatBytes(bytes)} / ${formatBytes(totalBytes)}` }
+  }
+  return {
+    label,
+    detail: files == null ? undefined : `已检查 ${files.toLocaleString('zh-CN')} 个文件 · ${formatBytes(bytes)}`,
+  }
 }

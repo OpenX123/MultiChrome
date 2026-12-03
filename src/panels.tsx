@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { AppWindow, Archive, Clock3, Ellipsis, ExternalLink, FileArchive, HardDriveDownload, Layers, Monitor, Moon, PanelTop, Settings2, Sun, X } from 'lucide-react'
-import { account, formatDate, jobLabels, readableError, type AppState, type Environment, type Job, type Settings, type Theme } from './api'
+import { account, backupProgress, formatDate, jobLabels, readableError, type AppState, type Environment, type Job, type Settings, type Theme } from './api'
 import { EmptyMessage, Field, InfoBox, SettingsEntry, SnapshotEntry, StatusBadge } from './components'
 import { type DialogState } from './dialogs'
 
@@ -79,14 +79,15 @@ export function BackupPanel({ data, onDialog, readonly, rollback }: PanelProps &
     </InfoBox>}
     <section className="surface content-panel">
       <div className="panel-heading">
-        <div><h2>完整 Chrome 数据</h2><p>发现 {directoryCount} 个数据目录、{profileCount} 个 Profile。可选择目录，把其中的全部 Chrome 资料保存为加密 ZIP。</p></div>
-        <button className="button primary" disabled={readonly} onClick={() => onDialog({ kind: 'exportData' })}><Archive size={16} />备份完整 Chrome 数据</button>
+        <div><h2>Chrome 数据备份</h2><p>发现 {directoryCount} 个数据目录、{profileCount} 个 Profile。精简备份跳过可重建缓存，保留站点数据。</p></div>
+        <button className="button primary" disabled={readonly} onClick={() => onDialog({ kind: 'exportData', mode: 'compact' })}><Archive size={16} />精简备份</button>
       </div>
       <div className="panel-list">
+        <SettingsEntry icon={<Archive size={20} />} title="完整备份" description="将所选目录中的 Chrome 资料和缓存保存为加密 ZIP。" disabled={readonly} onClick={() => onDialog({ kind: 'exportData' })} />
         <SettingsEntry icon={<FileArchive size={20} />} title="仅导出管理配置" description="保存 MultiChrome 分组、目录绑定、备注、设置与工作区。" onClick={() => onDialog({ kind: 'exportConfig' })} />
         <SettingsEntry icon={<HardDriveDownload size={20} />} title="从 ZIP 恢复" description="验证备份内容，再应用管理配置或恢复到新目录。" onClick={() => onDialog({ kind: 'restoreBackup' })} />
       </div>
-      <div className="settings-body"><InfoBox>两类 ZIP 都有 <code>config.json</code>。完整备份还含 <code>data/</code>，其中保存 Profile、书签、扩展和其他浏览器资料。</InfoBox></div>
+      <div className="settings-body"><InfoBox>精简备份和完整备份均需设置密码。ZIP 内的 <code>data/</code> 保存 Chrome 资料，<code>config.json</code> 保存管理配置。</InfoBox></div>
     </section>
     <section className="surface content-panel">
       <div className="panel-heading"><div><h2>回退导入</h2><p>恢复最近一次导入前的 MultiChrome 配置。</p></div>
@@ -158,16 +159,20 @@ export function JobsPanel({ jobs, onCancel, onClose }: { jobs: Job[]; onCancel: 
   const failing = current?.items.filter(item => item.state === 'failed').length || 0
   const successes = current?.items.filter(item => ['succeeded', 'success', 'done', 'completed'].includes(item.state)).length || 0
   const pending = current && ['queued', 'running', 'pending'].includes(current.state)
+  const stage = current && backupProgress(current)
   return <section className="jobs-panel" aria-label="操作队列">
     <div className="jobs-heading"><div><Clock3 size={17} /><h2>操作队列</h2></div><button className="icon-button" title="收起任务队列" aria-label="收起任务队列" onClick={onClose}><X size={17} /></button></div>
     {!current ? <EmptyMessage icon={<Clock3 size={23} />} title="没有操作记录" description="批量操作、工作区恢复和备份进度会显示在此处。" /> :
       <div className="jobs-content">
         <div className="jobs-summary">
           <select aria-label="查看操作任务" value={current.id} onChange={event => setJobId(event.target.value)}>{jobs.map(item => <option key={item.id} value={item.id}>{item.label} · {jobLabels[item.state] || item.state}</option>)}</select>
-          <strong>{current.completed}/{current.total}</strong><span>成功 {successes}</span><span>失败 {failing}</span>
+          {!stage && <><strong>{current.completed}/{current.total}</strong><span>成功 {successes}</span><span>失败 {failing}</span></>}
           {pending && <button className="button compact" onClick={() => onCancel(current.id)}>{/备份|导出|归档|ZIP/.test(current.label) ? '取消任务' : '取消待执行项'}</button>}
         </div>
-        <progress max={Math.max(current.total, 1)} value={current.completed} aria-label="任务进度" />
+        {stage ? <div className="job-stage">
+          <div className="job-stage-caption"><strong>{stage.label}</strong>{stage.detail && <span>{stage.detail}</span>}{stage.percent != null && <span>{stage.percent}%</span>}</div>
+          <progress max={100} value={stage.percent} aria-label={`${stage.label}进度`} />
+        </div> : <progress max={Math.max(current.total, 1)} value={current.completed} aria-label="任务进度" />}
         <div className="job-items">{current.items.map(item => <details className="job-item" key={item.id}>
           <summary><span>{item.name}</span><span className={item.state === 'failed' ? 'job-error' : ''}>{item.state === 'running' && item.message ? item.message : jobLabels[item.state] || item.state}</span>{item.message && <Ellipsis size={16} />}</summary>
           {item.message && <p>{item.message}</p>}

@@ -9,6 +9,8 @@ description = "Windows Chrome environment manager"
 default = ["desktop"]
 desktop = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-single-instance"]
 custom-protocol = ["desktop", "tauri/custom-protocol"]
+account-preview = []
+native-ui = []
 
 [[bin]]
 name = "MultiChrome"

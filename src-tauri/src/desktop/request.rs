@@ -1,4 +1,7 @@
-use crate::store::{Environment, Group, Settings};
+use crate::{
+    backup::BackupMode,
+    store::{Environment, Group, Settings},
+};
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -113,11 +116,18 @@ pub enum Request {
     EstimateBackup {
         ids: Vec<String>,
         path: Option<PathBuf>,
+        #[serde(default)]
+        mode: BackupMode,
+    },
+    BackupDestinationSpace {
+        path: PathBuf,
     },
     ExportBackup {
         path: PathBuf,
         password: Option<String>,
         ids: Option<Vec<String>>,
+        #[serde(default)]
+        mode: BackupMode,
         #[serde(default)]
         close_running: bool,
         #[serde(default)]

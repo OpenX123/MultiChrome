@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MultiChrome Rust dependency licenses</title>
+<style>
+  body { font: 1rem/1.5 system-ui, sans-serif; max-width: 70ch; margin: 2rem auto; padding: 0 1rem }
+  pre { font: .875rem/1.5 monospace; white-space: pre-wrap; overflow-wrap: anywhere }
+</style>
+<h1>MultiChrome Rust dependency licenses</h1>
+<p>The links below point to the source archives for the crate versions shipped with MultiChrome.</p>
+{{#each licenses}}
+<section>
+  <h2>{{name}} ({{id}})</h2>
+  <ul>
+    {{#each used_by}}
+      {{#unless (eq crate.name "multichrome")}}
+        {{#unless (eq crate.name "multichrome-gpui")}}
+          <li>{{crate.name}} {{crate.version}} · <a href="https://static.crates.io/crates/{{crate.name}}/{{crate.name}}-{{crate.version}}.crate">Source archive</a></li>
+        {{/unless}}
+      {{/unless}}
+    {{/each}}
+  </ul>
+  <pre>{{text}}</pre>
+</section>
+{{/each}}
+<!-- Bundled icon notice -->
+</html>

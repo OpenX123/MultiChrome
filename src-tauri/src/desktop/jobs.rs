@@ -1,3 +1,4 @@
+use crate::backup::ExportProgress;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,6 +11,8 @@ pub struct Item {
     pub name: String,
     pub state: &'static str,
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ExportProgress>,
 }
 
 #[derive(Serialize)]
@@ -43,6 +46,7 @@ impl Job {
                         name,
                         state: "queued",
                         message: None,
+                        progress: None,
                     })
                     .collect(),
             ),
@@ -66,6 +70,13 @@ impl Job {
         let mut items = self.items.lock().unwrap();
         items[index].state = state;
         items[index].message = message;
+        items[index].progress = None;
+    }
+
+    pub fn update_progress(&self, index: usize, progress: ExportProgress) {
+        let mut items = self.items.lock().unwrap();
+        items[index].message = None;
+        items[index].progress = Some(progress);
     }
 
     pub fn run_items(

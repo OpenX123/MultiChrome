@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { AppWindow, Archive, Check, ChevronDown, ExternalLink, FolderInput, Folders, Grid2X2, HardDriveDownload, Layers, RefreshCw, ScanLine, Search, ShieldCheck, TriangleAlert, X } from 'lucide-react'
-import { api, chooseFile, chooseZip, formatBytes, formatDate, isActive, jobLabels, readableError, type AppState, type BackupEstimate, type BackupPreview, type Candidate, type EnvironmentDraft, type Group, type Profile } from './api'
+import { api, chooseFile, chooseZip, formatBytes, formatDate, isActive, jobLabels, readableError, type AppState, type BackupEstimate, type BackupMode, type BackupPreview, type Candidate, type EnvironmentDraft, type Group, type Profile } from './api'
 import { EmptyMessage, Field, FormFooter, InfoBox, Modal, PathControl, SnapshotEntry, StatusBadge } from './components'
 
 export type DialogState =
@@ -10,7 +10,8 @@ export type DialogState =
   | { kind: 'move' | 'arrange'; ids: string[] }
   | { kind: 'windows'; id: string }
   | { kind: 'snapshots'; restore?: boolean }
-  | { kind: 'exportConfig' | 'exportData'; ids?: string[] }
+  | { kind: 'exportConfig' }
+  | { kind: 'exportData'; ids?: string[]; mode?: BackupMode }
   | { kind: 'restoreBackup' }
   | { kind: 'confirm'; title: string; description: string; submit: string; action: () => Promise<void>; danger?: boolean }
 
@@ -59,8 +60,8 @@ export function AppDialog(props: DialogProps) {
     case 'arrange': return <ArrangeDialog {...props} ids={dialog.ids} />
     case 'windows': return <WindowsDialog {...props} id={dialog.id} />
     case 'snapshots': return <SnapshotsDialog {...props} restore={dialog.restore} />
-    case 'exportConfig': return <ExportDialog {...props} ids={[]} full={false} />
-    case 'exportData': return <ExportDialog {...props} ids={dialog.ids} full />
+    case 'exportConfig': return <ExportDialog {...props} ids={[]} />
+    case 'exportData': return <ExportDialog {...props} ids={dialog.ids} mode={dialog.mode ?? 'full'} />
     case 'restoreBackup': return <RestoreDialog {...props} />
     case 'confirm': return <ConfirmDialog {...props} {...dialog} />
   }
@@ -339,7 +340,9 @@ function ConfirmDialog({ title, description, submit, action, danger, onClose, an
   </Modal>
 }
 
-function ExportDialog({ ids, full, data, onClose, refresh, announce, showJobs }: Common & { ids?: string[]; full: boolean }) {
+function ExportDialog({ ids, mode, data, onClose, refresh, announce, showJobs }: Common & { ids?: string[]; mode?: BackupMode }) {
+  const hasData = mode != null
+  const compact = mode === 'compact'
   const targets = data.backupTargets ?? data.environments.map(item => ({
     id: item.id, name: item.name, userDataDir: item.userDataDir, profileCount: item.profiles.length, windowCount: item.windows.length,
     status: isActive(item.status) ? 'running' as const : item.status === 'stopped' ? 'stopped' as const : 'unknown' as const,
@@ -353,48 +356,61 @@ function ExportDialog({ ids, full, data, onClose, refresh, announce, showJobs }:
   const [reopen, setReopen] = useState(false)
   const [estimate, setEstimate] = useState<BackupEstimate>()
   const [estimateError, setEstimateError] = useState('')
-  const [estimating, setEstimating] = useState(false)
+  const [estimating, setEstimating] = useState(() => Boolean(mode && selected.size))
+  const [destinationSpace, setDestinationSpace] = useState<{ path: string; availableBytes: number | null }>()
   const task = useTask(onClose, announce)
   useEffect(() => {
-    if (!full || !selected.size) { setEstimate(undefined); setEstimating(false); return }
+    if (!mode || !selected.size) { setEstimate(undefined); setEstimating(false); return }
     let current = true
     setEstimate(undefined)
     setEstimateError('')
     setEstimating(true)
     const timeout = window.setTimeout(() => {
-      api<BackupEstimate>({ type: 'estimateBackup', ids: [...selected], path: path || undefined }).then(result => {
+      api<BackupEstimate>({ type: 'estimateBackup', ids: [...selected], mode }).then(result => {
         if (current) setEstimate(result)
       }).catch(error => { if (current) setEstimateError(readableError(error)) }).finally(() => { if (current) setEstimating(false) })
     }, 300)
     return () => { current = false; window.clearTimeout(timeout) }
-  }, [full, selected, path])
+  }, [mode, selected])
+  useEffect(() => {
+    if (!hasData || !path) return
+    let current = true
+    api<{ availableBytes: number | null }>({ type: 'backupDestinationSpace', path }).then(({ availableBytes }) => {
+      if (current) setDestinationSpace({ path, availableBytes })
+    }).catch(() => { if (current) setDestinationSpace({ path, availableBytes: null }) })
+    return () => { current = false }
+  }, [hasData, path])
   const chosen = targets.filter(item => selected.has(item.id))
   const profileCount = chosen.reduce((total, item) => total + item.profileCount, 0)
   const active = chosen.filter(item => item.status === 'running' || estimate?.runningIds?.includes(item.id))
+  const running = chosen.some(item => item.status === 'running')
   const unknown = chosen.some(item => item.status === 'unknown')
   const missing = chosen.length < selected.size
   const allSelected = targets.length > 0 && chosen.length === targets.length && !missing
+  const availableBytes = destinationSpace?.path === path ? destinationSpace.availableBytes : null
+  const blocked = !path || (hasData && (!chosen.length || missing || (running && !closeRunning)))
   function applySelection(next: Set<string>) {
     setSelected(next)
     setCloseRunning(false)
     setReopen(false)
   }
   function submit() {
-    if (!path || (full && (!chosen.length || missing || (active.length > 0 && !closeRunning)))) return
+    if (blocked) return
     if (password !== verify) { task.setError('两次输入的密码不同。'); return }
-    const allowClose = full && active.length > 0 && closeRunning
+    const allowClose = hasData && active.length > 0 && closeRunning
     void task.run(async () => {
       const outcome = await api({
-        type: 'exportBackup', path, password: password || undefined, ids: full ? [...selected] : undefined,
+        type: 'exportBackup', path, password: password || undefined, ids: hasData ? [...selected] : undefined, mode,
         closeRunning: allowClose, reopen: allowClose && reopen,
       })
       await refresh()
       if (outcome?.jobId) showJobs()
     }, '已提交备份任务')
   }
-  return <Modal title={full ? '备份完整 Chrome 数据' : '仅导出管理配置'} description={full ? '把选中的 Chrome 数据目录及其中所有 Profile 保存为加密 ZIP。' : '此 ZIP 仅保存 MultiChrome 的环境绑定、分组、备注、设置和工作区。'} icon={<Archive size={20} />} onClose={onClose} wide={full}>
+  return <Modal title={compact ? '精简备份 Chrome 数据' : hasData ? '备份完整 Chrome 数据' : '仅导出管理配置'} description={hasData ? '把选中的 Chrome 数据目录及其中所有 Profile 保存为加密 ZIP。' : '此 ZIP 仅保存 MultiChrome 的环境绑定、分组、备注、设置和工作区。'} icon={<Archive size={20} />} onClose={onClose} wide={hasData}>
     <form className="form" onSubmit={modalForm(submit)}>
-      {full && <>
+      {hasData && <>
+        {compact && <InfoBox>跳过 <code>Cache</code>、<code>Code Cache</code> 和 <code>GPUCache</code> 等可重建缓存。保留书签、历史、扩展、会话及站点离线数据，Chrome 原文件保留在原位置。</InfoBox>}
         <div className="form-list-heading"><strong>备份范围 <span>{chosen.length} / {targets.length} 个数据目录，{profileCount} 个 Profile</span></strong>
           {targets.length > 0 && <button className="text-button" type="button" onClick={() => applySelection(allSelected ? new Set() : new Set(targets.map(item => item.id)))}>{allSelected ? '取消全选' : '全选'}</button>}</div>
         <div className="check-list export-list">
@@ -407,9 +423,13 @@ function ExportDialog({ ids, full, data, onClose, refresh, announce, showJobs }:
           {!targets.length && <InfoBox>未发现可备份的 Chrome 数据目录。可先在环境管理中添加自定义目录。</InfoBox>}
         </div>
         {missing && <InfoBox error>部分已选目录当前不可用，请重新选择备份范围。</InfoBox>}
-        {!!chosen.length && !missing && <InfoBox>{estimating ? '正在估算数据量和目标位置的磁盘空间…' : estimate ? `源数据约 ${formatBytes(estimate.bytes)}${estimate.availableBytes == null ? '' : `，目标磁盘可用 ${formatBytes(estimate.availableBytes)}`}` : '无法估算数据量，提交后将检查可用空间。'}{estimateError && <small>{estimateError}</small>}</InfoBox>}
-        {active.length > 0 && <InfoBox><strong>备份前需要关闭正在使用的目录</strong><span>{active.map(item => item.name).join('、')}</span>
-          <span>可以自行关闭这些 Chrome 窗口，也可以在下面授权。所选数据目录中其他账号的 Chrome 窗口也可能关闭。</span>
+        {!!chosen.length && !missing && <InfoBox>
+          <span>{estimating ? '正在估算待打包数据量…' : estimate ? `待打包数据约 ${formatBytes(estimate.bytes)}（压缩前）` : '暂时无法估算数据量，提交后将检查可用空间。'}</span>
+          {availableBytes != null && <span>目标磁盘可用 {formatBytes(availableBytes)}</span>}
+          {estimateError && <small>{estimateError}</small>}
+        </InfoBox>}
+        {active.length > 0 && <InfoBox><strong>{running ? '备份前需要退出正在运行的 Chrome' : '估算时检测到 Chrome 正在使用所选目录'}</strong><span>{active.map(item => item.name).join('、')}</span>
+          <span>可以自行退出 Chrome，也可以在下面授权关闭。开始备份时会重新检查占用状态。所选目录中其他账号的 Chrome 窗口也可能关闭。</span>
           <label className="checkbox-label"><input type="checkbox" checked={closeRunning} onChange={event => {
             setCloseRunning(event.target.checked)
             if (!event.target.checked) setReopen(false)
@@ -418,15 +438,16 @@ function ExportDialog({ ids, full, data, onClose, refresh, announce, showJobs }:
         </InfoBox>}
         {unknown && <InfoBox>部分目录的运行状态待确认。提交后，MultiChrome 会核对占用状态，再开始备份。</InfoBox>}
       </>}
-      {full ? <InfoBox>完整 ZIP 包含 <code>config.json</code> 和 <code>data/</code>。浏览器资料保存在 <code>data/</code> 中。</InfoBox> : <InfoBox><code>config.json</code> 保存管理设置。浏览器资料可用「备份完整 Chrome 数据」导出。</InfoBox>}
+      {!hasData && <InfoBox><code>config.json</code> 保存管理设置。需要浏览器资料时，请选择精简备份或完整备份。</InfoBox>}
       <PathControl label="保存位置" value={path} placeholder="选择 ZIP 保存位置" onChoose={() => void task.run(async () => {
-        const choice = await chooseZip(full ? 'MultiChrome-complete-chrome-data.zip' : 'MultiChrome-settings-only.zip'); if (choice) setPath(choice)
+        const choice = await chooseZip(compact ? 'MultiChrome-compact-chrome-data.zip' : hasData ? 'MultiChrome-complete-chrome-data.zip' : 'MultiChrome-settings-only.zip')
+        if (choice) setPath(choice)
       })} />
       <div className="form-grid">
-        <Field label={full ? '备份密码' : '备份密码（可选）'}><input type="password" required={full} autoComplete="new-password" value={password} onChange={event => setPassword(event.target.value)} /></Field>
-        <Field label="确认密码"><input type="password" required={full || !!password} autoComplete="new-password" value={verify} onChange={event => setVerify(event.target.value)} /></Field>
+        <Field label={hasData ? '备份密码' : '备份密码（可选）'}><input type="password" required={hasData} autoComplete="new-password" value={password} onChange={event => setPassword(event.target.value)} /></Field>
+        <Field label="确认密码"><input type="password" required={hasData || !!password} autoComplete="new-password" value={verify} onChange={event => setVerify(event.target.value)} /></Field>
       </div>
-      <ErrorText>{task.error}</ErrorText><FormFooter onClose={onClose} busy={task.busy} disabled={!path || (full && (!chosen.length || missing || (active.length > 0 && !closeRunning)))} submit={full ? '开始完整备份' : '导出管理配置'} />
+      <ErrorText>{task.error}</ErrorText><FormFooter onClose={onClose} busy={task.busy} disabled={blocked} submit={compact ? '开始精简备份' : hasData ? '开始完整备份' : '导出管理配置'} />
     </form>
   </Modal>
 }
@@ -449,7 +470,7 @@ function RestoreDialog({ onClose, refresh, announce, showJobs }: Common) {
   const [importConfig, setImportConfig] = useState(true)
   const task = useTask(onClose, announce)
   const destinations = useMemo(() => [...selected].map(id => ({ id, path: parents[id] && validLeaf(leaves[id]?.trim() || '') ? joinWindows(parents[id], leaves[id].trim()) : '' })), [selected, parents, leaves])
-  const full = preview && (/full|data/i.test(preview.kind) || preview.environments.some(item => item.bytes > 0))
+  const hasData = preview?.kind === 'full' || preview?.kind === 'compact'
   function inspect() {
     void task.run(async () => {
       const result = await api<BackupPreview>({ type: 'inspectBackup', path, password: password || undefined })
@@ -462,7 +483,7 @@ function RestoreDialog({ onClose, refresh, announce, showJobs }: Common) {
   }
   function restore() {
     void task.run(async () => {
-      const choices = full ? destinations : []
+      const choices = hasData ? destinations : []
       if (choices.some(item => !item.path)) throw new Error('请为每个选中的环境指定新目录。')
       if (new Set(choices.map(item => pathKey(item.path))).size !== choices.length) throw new Error('每个环境需要不同的目标目录。')
       const outcome = await api({ type: 'restoreBackup', path, password: password || undefined, importConfig, destinations: choices })
@@ -477,17 +498,17 @@ function RestoreDialog({ onClose, refresh, announce, showJobs }: Common) {
         <Field label="备份密码（按需填写）"><input type="password" autoComplete="off" value={password} onChange={event => setPassword(event.target.value)} /></Field>
         {task.busy && <InfoBox>正在验证备份文件。校验完成后才能预览和导入。</InfoBox>}
       </> : <>
-        <div className="restore-summary"><ShieldCheck size={23} /><div className="entry-copy"><strong>{full ? '完整 Chrome 数据备份' : '管理配置备份'}{preview.version == null ? '' : ` · 版本 ${preview.version}`}</strong>
+        <div className="restore-summary"><ShieldCheck size={23} /><div className="entry-copy"><strong>{preview.kind === 'compact' ? '精简 Chrome 数据备份' : hasData ? '完整 Chrome 数据备份' : '管理配置备份'}{preview.version == null ? '' : ` · 版本 ${preview.version}`}</strong>
           <span>{formatDate(preview.createdAt)} · {preview.configCount} 个环境 · {preview.groupCount} 个分组{preview.encrypted ? ' · 已加密' : ''}</span></div>
           <button type="button" className="button compact" onClick={() => setPreview(undefined)} disabled={task.busy}><X size={14} />更换备份</button></div>
-        {full && preview.environments.length > 0 && <div className="check-list restore-list">{preview.environments.map(item =>
+        {hasData && preview.environments.length > 0 && <div className="check-list restore-list">{preview.environments.map(item =>
           <div key={item.id} className="restore-entry">
             <label className="check-entry">
-              {full && <input type="checkbox" checked={selected.has(item.id)} onChange={event => setSelected(current => toggle(current, item.id, event.target.checked))} />}
+              <input type="checkbox" checked={selected.has(item.id)} onChange={event => setSelected(current => toggle(current, item.id, event.target.checked))} />
               <span className="entry-copy"><strong>{item.name}</strong><span>{item.pathStatus || item.userDataDir}</span></span>
-              {full && <span className="tag">{formatBytes(item.bytes)}</span>}
+              <span className="tag">{formatBytes(item.bytes)}</span>
             </label>
-            {full && selected.has(item.id) && <div className="restore-destination">
+            {selected.has(item.id) && <div className="restore-destination">
               <PathControl label="目标上级文件夹" value={parents[item.id] || ''} placeholder="选择上级文件夹" required={false} onChoose={() => void task.run(async () => {
                 const choice = await chooseFile('directory')
                 if (choice) setParents(current => ({ ...current, [item.id]: choice }))
@@ -495,7 +516,7 @@ function RestoreDialog({ onClose, refresh, announce, showJobs }: Common) {
               <Field label="新文件夹名称"><input required value={leaves[item.id] || ''} onChange={event => setLeaves(current => ({ ...current, [item.id]: event.target.value }))} /></Field>
             </div>}
           </div>)}</div>}
-        {(preview.configuration?.length || preview.groups?.length) ? <details className="preview-configuration" open={!full}>
+        {(preview.configuration?.length || preview.groups?.length) ? <details className="preview-configuration" open={!hasData}>
           <summary>配置明细与路径状态</summary>
           <div className="check-list">
             {preview.configuration?.map(item => <div className="check-entry" key={item.id}>
@@ -506,12 +527,12 @@ function RestoreDialog({ onClose, refresh, announce, showJobs }: Common) {
           </div>
           {preview.configuration?.some(item => item.pathStatus?.includes('其他环境登记')) && <InfoBox>有数据目录已被本机其他环境登记。请核对现有绑定，必要时先移除旧管理项或在恢复后重新绑定。</InfoBox>}
         </details> : null}
-        {full && <label className="checkbox-label"><input type="checkbox" checked={importConfig} onChange={event => setImportConfig(event.target.checked)} />同时导入管理配置并绑定已恢复的数据目录</label>}
-        <InfoBox>{full ? '恢复使用新目录。换电脑或重装 Windows 后，某些网站可能需要重新登录。' : '导入后可在环境详情中重新绑定本机路径，也可在备份与恢复页面回退导入的配置。'}</InfoBox>
+        {hasData && <label className="checkbox-label"><input type="checkbox" checked={importConfig} onChange={event => setImportConfig(event.target.checked)} />同时导入管理配置并绑定已恢复的数据目录</label>}
+        <InfoBox>{hasData ? '恢复使用新目录。换电脑或重装 Windows 后，某些网站可能需要重新登录。' : '导入后可在环境详情中重新绑定本机路径，也可在备份与恢复页面回退导入的配置。'}</InfoBox>
       </>}
       <ErrorText>{task.error}</ErrorText>
       <FormFooter onClose={onClose} busy={task.busy}
-        disabled={!path || Boolean(full && (destinations.some(item => !item.path) || (!destinations.length && !importConfig)))}
+        disabled={!path || (hasData && (destinations.some(item => !item.path) || (!destinations.length && !importConfig)))}
         submit={preview ? '确认恢复' : '验证并预览'} />
     </form>
   </Modal>

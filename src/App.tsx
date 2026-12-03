@@ -5,7 +5,7 @@ import {
   Folder, FolderInput, Folders, Grid2X2, Layers, LayoutGrid, List, Monitor, PanelLeft,
   Play, Plus, RefreshCw, ScanLine, Search, Settings2, Square, SunMoon, Users, X,
 } from 'lucide-react'
-import { account, api, chooseFile, desktop, emptyState, formatDate, isActive, readableError, type AccountAction, type Action, type AppState, type Candidate, type Environment, type Group, type Settings, type Theme } from './api'
+import { account, api, backupProgress, chooseFile, desktop, emptyState, formatDate, isActive, readableError, type AccountAction, type Action, type AppState, type Candidate, type Environment, type Group, type Settings, type Theme } from './api'
 import { AccountHome, type AccountScope } from './AccountHome'
 import { BrandMark, EmptyArtwork, EmptyMessage, InfoBox, StatusBadge } from './components'
 import { AppDialog, type DialogState } from './dialogs'
@@ -127,6 +127,7 @@ export function App() {
   const drawer = data.environments.find(item => item.id === drawerId)
   const outstanding = data.jobs.filter(item => ['queued', 'running', 'pending'].includes(item.state))
   const primaryJob = outstanding[0]
+  const primaryProgress = primaryJob && backupProgress(primaryJob)
   const headings = {
     accounts: {
       title: currentAccountGroup?.name || (accountScope === 'archived' ? '已归档' : accountScope === 'ungrouped' ? '未分组' : '全部账号'),
@@ -233,10 +234,14 @@ export function App() {
 
   return <div className={`application ${collapsed ? 'sidebar-collapsed' : ''}`}>
     <header className="app-header">
-      <div className="branding"><button className="brand-button" aria-label="MultiChrome 首页" onClick={() => navigateAccounts('all')}><BrandMark /><strong>MultiChrome</strong></button>
-        <button className="icon-button sidebar-toggle" aria-label={collapsed ? '展开侧栏' : '折叠侧栏'} title={collapsed ? '展开侧栏' : '折叠侧栏'} onClick={() => setCollapsed(current => !current)}><PanelLeft size={17} /></button>
+      <div className="branding">
+        <button className="brand-button" aria-label="MultiChrome 首页" onClick={() => navigateAccounts('all')}><BrandMark /><strong>MultiChrome</strong></button>
       </div>
       <div className="header-main">
+        <button type="button" className="icon-button sidebar-toggle" aria-controls="app-sidebar" aria-expanded={!collapsed}
+          aria-label={collapsed ? '展开侧栏' : '折叠侧栏'} title={collapsed ? '展开侧栏' : '折叠侧栏'} onClick={() => setCollapsed(current => !current)}>
+          <PanelLeft size={17} />
+        </button>
         <label className="search"><Search size={17} /><input aria-label={page === 'environments' ? '搜索环境' : '搜索账号'} ref={searchRef} placeholder={page === 'environments' ? '搜索环境、账号或分组' : '搜索账号名称、邮箱或 Profile'} value={query} onChange={event => changeSearch(event.target.value)} />
           {query ? <button type="button" className="icon-button" title="清空搜索" aria-label="清空搜索" onClick={() => changeSearch('')}><X size={15} /></button> : <kbd>Ctrl K</kbd>}
         </label>
@@ -246,7 +251,7 @@ export function App() {
         </div>
       </div>
     </header>
-    <aside className="sidebar" aria-label="主导航">
+    <aside id="app-sidebar" className="sidebar" aria-label="主导航">
       <nav className="sidebar-scroll">
         <div className="nav-heading">Chrome 账号</div>
         <NavButton icon={<Users />} label="全部账号" count={activeAccounts.length} active={page === 'accounts' && accountScope === 'all'} onClick={() => navigateAccounts('all')} />
@@ -338,7 +343,9 @@ export function App() {
     </main>
     <footer className="status-bar">
       <span className="status-bar-context"><Monitor size={14} />本机管理<span className="footer-divider" />{page === 'accounts' ? `${accounts.length} 个账号` : `${count} 个环境`}</span>
-      {primaryJob && <span className="footer-progress">{primaryJob.label} {primaryJob.completed}/{primaryJob.total}</span>}
+      {primaryJob && <span className="footer-progress">{primaryJob.label}{primaryProgress
+        ? ` · ${primaryProgress.label}${primaryProgress.percent == null ? '' : ` ${primaryProgress.percent}%`}`
+        : ` ${primaryJob.completed}/${primaryJob.total}`}</span>}
       <button className="queue-button" aria-expanded={jobsOpen} onClick={() => setJobsOpen(current => !current)}>
         <Clock3 size={15} />操作队列{outstanding.length > 0 && <span className="queue-count">{outstanding.length}</span>}{jobsOpen ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
       </button>

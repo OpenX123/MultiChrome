@@ -1,4 +1,4 @@
-name: Build and release Windows x64
+name: Build and release GPUI for Windows x64
 
 on:
   push:
@@ -12,76 +12,54 @@ permissions:
 
 jobs:
   build:
-    name: Build and test Windows x64
+    name: Build and test GPUI on Windows x64
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
-      RUSTUP_TOOLCHAIN: stable
+      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '24'
-          cache: npm
-
-      - name: Set up stable Rust
-        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - name: Install Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
 
       - name: Check release version
         if: github.ref_type == 'tag'
         run: |
           $tag = $env:GITHUB_REF_NAME
           if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
-            throw "Expected a release tag such as v0.2.1, got $tag."
+            throw "Expected a stable release tag such as v0.2.2, got $tag."
           }
-          $tauri = Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json
-          $npm = Get-Content -Raw package.json | ConvertFrom-Json
-          $cargoJson = cargo metadata --locked --manifest-path src-tauri/Cargo.toml --format-version 1 --no-deps
+          $cargoJson = cargo metadata --locked --manifest-path src-gpui/Cargo.toml --format-version 1 --no-deps
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $cargo = $cargoJson | ConvertFrom-Json
-          $version = $tag.Substring(1)
-          if ($tauri.version -cne $version -or $npm.version -cne $version -or $cargo.packages[0].version -cne $version) {
-            throw "The tag $tag must match the versions in tauri.conf.json, package.json and Cargo.toml."
+          $version = ($cargoJson | ConvertFrom-Json).packages[0].version
+          if ("v$version" -cne $tag) {
+            throw "The tag $tag must match the GPUI package version $version."
           }
 
-      - name: Install frontend dependencies
-        run: npm.cmd ci
+      - name: Test the GPUI application
+        run: cargo test --locked --release --manifest-path src-gpui/Cargo.toml --target-dir .output/gpui-account-home-target
 
-      - name: Install cargo-about
-        run: |
-          $tool = 'cargo-about-0.9.3-x86_64-pc-windows-msvc'
-          $archive = Join-Path $env:RUNNER_TEMP "$tool.tar.gz"
-          $url = "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$tool.tar.gz"
-          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 3
-          $expected = '9E2942533EF1C592C4A70BDB384CAE1550A3F5FC9AE40379B6662E3D2F16FE02'
-          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $expected) {
-            throw 'cargo-about download failed SHA-256 verification.'
-          }
-          tar -xzf $archive -C $env:RUNNER_TEMP
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Join-Path $env:RUNNER_TEMP $tool | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Test the shared Rust core
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --no-default-features --features native-ui --lib
 
-      - name: Generate Rust dependency notices
-        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/generate-rust-licenses.ps1
-
-      - name: Build frontend, desktop app and offline installer
-        run: npm.cmd run tauri -- build --ci --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.release.conf.json -- --locked
-
-      - name: Run Rust release tests
-        run: cargo test --locked --release --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --features custom-protocol --lib
+      - name: Build the GPUI executable
+        run: ./scripts/build-gpui-windows.ps1
 
       - name: Package Windows downloads
         run: ./scripts/package-windows.ps1
+
+      - name: Verify the installer and portable package
+        run: ./scripts/test-gpui-package.ps1 -UseReleaseInstaller
 
       - name: Upload Windows downloads
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: MultiChrome-win-x64
           path: |
-            artifacts/win-x64/MultiChrome-win-x64-offline-setup.exe
+            artifacts/win-x64/MultiChrome-win-x64-setup.exe
             artifacts/win-x64/MultiChrome-win-x64-portable.zip
             artifacts/win-x64/SHA256SUMS.txt
           if-no-files-found: error
@@ -96,7 +74,8 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: release-${{ github.ref }}
+      group: multichrome-windows-stable-release
+      queue: max
     steps:
       - name: Download verified Windows build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -113,19 +92,55 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           sha256sum --check SHA256SUMS.txt
-          assets=(MultiChrome-win-x64-offline-setup.exe MultiChrome-win-x64-portable.zip SHA256SUMS.txt)
+          assets=(MultiChrome-win-x64-setup.exe MultiChrome-win-x64-portable.zip SHA256SUMS.txt)
+          latest=true
+          if ! current_tag=$(gh release view --json tagName --jq .tagName); then
+            [[ $(gh release list --limit 1 --json tagName --jq length) == 0 ]]
+          fi
+          if [[ $current_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $current_tag != "$RELEASE_TAG" ]] &&
+             [[ $(printf '%s\n' "$current_tag" "$RELEASE_TAG" | sort -V | tail -n 1) == "$current_tag" ]]; then
+            latest=false
+          fi
           if [[ $(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null) == true ]]; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --draft=false
+            gh release edit "$RELEASE_TAG" --draft=false "--latest=$latest"
           else
             notes=$(cat <<'EOF'
           ## Windows x64 下载
 
-          - 离线安装包 `MultiChrome-win-x64-offline-setup.exe` 内置 WebView2 Evergreen 独立安装程序。
-          - 便携版 `MultiChrome-win-x64-portable.zip` 解压后运行 `MultiChrome.exe`，需要电脑已安装 WebView2 Evergreen。
+          - `MultiChrome-win-x64-setup.exe` 为 GPUI 安装包，可覆盖已有的 MultiChrome 安装。
+          - `MultiChrome-win-x64-portable.zip` 为便携版，解压后运行 `MultiChrome.exe`。
           - `SHA256SUMS.txt` 提供两个下载文件的 SHA-256 校验值。
+
+          GPUI 版运行时会检查稳定版更新。发现新版后，点击主窗口右上角的「更新到 v…」即可下载安装。
           EOF
             )
             gh release create "$RELEASE_TAG" "${assets[@]}" \
-              --verify-tag --title "MultiChrome $RELEASE_TAG" --notes "$notes" --generate-notes
+              --verify-tag "--latest=$latest" --title "MultiChrome $RELEASE_TAG" --notes "$notes" --generate-notes
           fi
+
+      - name: Verify published update assets
+        working-directory: release
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          for attempt in {1..6}; do
+            if release_json=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG") &&
+               jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and (.draft or .prerelease | not)' <<< "$release_json" &&
+               latest_tag=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name) &&
+               [[ $(printf '%s\n' "$latest_tag" "$RELEASE_TAG" | sort -V | tail -n 1) == "$latest_tag" ]]; then
+              verified=true
+              while read -r hash filename; do
+                jq -e --arg name "$filename" --arg digest "sha256:$hash" \
+                  '.assets | any(.name == $name and .state == "uploaded" and .digest == $digest)' <<< "$release_json" || verified=false
+              done < SHA256SUMS.txt
+              if [[ $verified == true ]]; then
+                exit 0
+              fi
+            fi
+            sleep 5
+          done
+          exit 1

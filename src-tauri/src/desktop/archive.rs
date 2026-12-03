@@ -3,7 +3,7 @@ use super::{
     request::Destination, short_path,
 };
 use crate::{
-    backup::{self, Manifest, Source},
+    backup::{self, BackupMode, ExportProgress, Manifest, Source},
     platform,
     store::{AccountRecord, Config, Environment, account_id},
 };
@@ -116,18 +116,23 @@ fn check_import_config(manifest: &Manifest) -> Result<Config, String> {
     Ok(config)
 }
 
-fn size_tree(root: &Path) -> Result<u64, String> {
+fn size_tree(root: &Path, mode: BackupMode) -> Result<u64, String> {
     let mut size = 0u64;
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
             let meta = entry.metadata().map_err(|error| error.to_string())?;
             if meta.file_attributes() & 0x400 != 0 {
-                return Err(format!("发现链接或重解析点：{}", entry.path().display()));
+                return Err(format!("发现链接或重解析点：{}", path.display()));
+            }
+            let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
+            if backup::skip_source_entry(mode, relative, meta.is_dir()) {
+                continue;
             }
             if meta.is_dir() {
-                dirs.push(entry.path());
+                dirs.push(path);
             } else {
                 size = size.saturating_add(meta.len());
             }
@@ -149,6 +154,10 @@ fn available_space(path: &Path) -> Option<u64> {
         )
     };
     (ok != 0).then_some(free)
+}
+
+pub(super) fn backup_destination_space(path: &Path) -> serde_json::Value {
+    json!({ "availableBytes": local_path(path).then(|| available_space(path)).flatten() })
 }
 
 fn intersects(a: &Path, b: &Path) -> bool {
@@ -411,7 +420,12 @@ impl Core {
             .collect()
     }
 
-    pub(super) fn estimate_backup(&self, ids: &[String], path: Option<&Path>) -> Reply {
+    pub(super) fn estimate_backup(
+        &self,
+        ids: &[String],
+        path: Option<&Path>,
+        mode: BackupMode,
+    ) -> Reply {
         let config = self.store.lock().unwrap().config()?;
         let scan = self.scan()?;
         let targets = chosen(
@@ -423,7 +437,7 @@ impl Core {
         for env in &targets {
             ensure_bound(env)?;
             let root = platform::resolve_root(data_root(env))?;
-            bytes = bytes.saturating_add(size_tree(&root)?);
+            bytes = bytes.saturating_add(size_tree(&root, mode)?);
             if platform::directory_in_use(&root, &scan)? {
                 running.push(env.id.clone());
             }
@@ -475,6 +489,7 @@ impl Core {
         path: PathBuf,
         password: Option<String>,
         ids: Option<Vec<String>>,
+        mode: BackupMode,
         close_running: bool,
         reopen: bool,
     ) -> Reply {
@@ -492,7 +507,7 @@ impl Core {
             None => Vec::new(),
         };
         if !targets.is_empty() && password.as_deref().is_none_or(str::is_empty) {
-            return Err("完整 Chrome 数据备份需要设置密码".into());
+            return Err("Chrome 数据备份需要设置密码".into());
         }
         if !local_path(&path)
             || path.exists()
@@ -519,10 +534,10 @@ impl Core {
                 root: data_root(env).to_owned(),
             });
         }
-        let label = if sources.is_empty() {
-            "导出管理配置 ZIP"
-        } else {
-            "备份完整 Chrome 数据"
+        let label = match (sources.is_empty(), mode) {
+            (true, _) => "导出管理配置 ZIP",
+            (false, BackupMode::Full) => "备份完整 Chrome 数据",
+            (false, BackupMode::Compact) => "备份精简 Chrome 数据",
         };
         self.start_job(
             label,
@@ -586,23 +601,23 @@ impl Core {
                             Ok(())
                         };
                         let mut before_publish = check_live;
-                        job.update(index, "running", Some("正在写入并校验 ZIP".into()));
                         let mut display = Instant::now();
-                        let mut progress = |bytes| {
-                            if display.elapsed() >= Duration::from_millis(350) {
-                                job.update(
-                                    index,
-                                    "running",
-                                    Some(format!("已处理 {} MiB", bytes / 1_048_576u64)),
-                                );
+                        let mut last_phase = None;
+                        let mut progress = |progress: ExportProgress| {
+                            if last_phase != Some(progress.phase)
+                                || display.elapsed() >= Duration::from_millis(250)
+                            {
+                                job.update_progress(index, progress);
+                                last_phase = Some(progress.phase);
                                 display = Instant::now();
                             }
                         };
-                        backup::export_with_progress_and_publish_check(
+                        backup::export_with_mode_and_progress(
                             &path,
                             password.as_deref(),
                             &config,
                             &sources,
+                            mode,
                             &mut guard,
                             &mut progress,
                             &mut before_publish,

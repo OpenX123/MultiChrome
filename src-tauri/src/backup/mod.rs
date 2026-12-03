@@ -38,11 +38,54 @@ pub struct Source {
     pub root: PathBuf,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BackupMode {
+    #[default]
+    Full,
+    Compact,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BackupKind {
     Config,
     Full,
+    Compact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportPhase {
+    Scanning,
+    Writing,
+    Verifying,
+    CheckingSource,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportProgress {
+    pub phase: ExportPhase,
+    pub bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub files: Option<u64>,
+}
+
+impl ExportProgress {
+    fn new(phase: ExportPhase, total_bytes: Option<u64>) -> Self {
+        Self {
+            phase,
+            bytes: 0,
+            total_bytes,
+            files: Some(0),
+        }
+    }
+
+    fn record_file(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        *self.files.get_or_insert(0) += 1;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,10 +170,39 @@ pub fn export_with_progress_and_publish_check(
     progress: &mut dyn FnMut(u64),
     before_publish: &mut Check<'_>,
 ) -> Result<Manifest> {
+    let mut last_bytes = 0;
+    export_with_mode_and_progress(
+        destination,
+        password,
+        config,
+        sources,
+        BackupMode::Full,
+        check,
+        &mut |update| {
+            if update.phase == ExportPhase::Writing && update.bytes > last_bytes {
+                last_bytes = update.bytes;
+                progress(update.bytes);
+            }
+        },
+        before_publish,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_with_mode_and_progress(
+    destination: &Path,
+    password: Option<&str>,
+    config: &Value,
+    sources: &[Source],
+    mode: BackupMode,
+    check: &mut Check<'_>,
+    progress: &mut dyn FnMut(ExportProgress),
+    before_publish: &mut Check<'_>,
+) -> Result<Manifest> {
     check()?;
     let password = password.filter(|value| !value.is_empty());
     if !sources.is_empty() && password.is_none() {
-        return Err("完整 Chrome 数据备份需要设置密码".into());
+        return Err("Chrome 数据备份需要设置密码".into());
     }
     if !config.is_object() {
         return Err("管理配置必须是 JSON 对象".into());
@@ -139,6 +211,8 @@ pub fn export_with_progress_and_publish_check(
     let parent = destination.parent().ok_or("找不到备份目标的父目录")?;
     let parent_handle = destination_guards.last().ok_or("无法确认备份目标父目录")?;
     let mut trees = Vec::<SourceTree>::new();
+    let mut scanning = ExportProgress::new(ExportPhase::Scanning, None);
+    progress(scanning);
     for source in sources {
         check()?;
         let (root, guards) = hold_directories(&source.root)?;
@@ -150,7 +224,10 @@ pub fn export_with_progress_and_publish_check(
             return Err(format!("备份源目录或目标路径存在重叠：{}", root.display()));
         }
         validate_id(&source.id)?;
-        let entries = inventory(&root, check)?;
+        let entries = inventory(&root, mode, check, &mut |bytes| {
+            scanning.record_file(bytes);
+            progress(scanning);
+        })?;
         trees.push(SourceTree {
             id: source.id.clone(),
             root,
@@ -179,10 +256,10 @@ pub fn export_with_progress_and_publish_check(
     let mut writer = ZipWriter::new(temporary.as_file_mut());
     let mut manifest = Manifest {
         version: VERSION,
-        kind: if sources.is_empty() {
-            BackupKind::Config
-        } else {
-            BackupKind::Full
+        kind: match (sources.is_empty(), mode) {
+            (true, _) => BackupKind::Config,
+            (false, BackupMode::Full) => BackupKind::Full,
+            (false, BackupMode::Compact) => BackupKind::Compact,
         },
         created_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -194,12 +271,10 @@ pub fn export_with_progress_and_publish_check(
         environments: Vec::with_capacity(trees.len()),
         config: Value::Null,
     };
+    let total_bytes = Some(scanning.bytes);
+    let mut writing = ExportProgress::new(ExportPhase::Writing, total_bytes);
+    progress(writing);
     write_json(&mut writer, CONFIG, &config_bytes, password, check)?;
-    let mut copied = 0u64;
-    let mut on_chunk = |bytes| {
-        copied = copied.saturating_add(bytes);
-        progress(copied);
-    };
 
     for (environment_index, tree) in trees.iter().enumerate() {
         let mut environment = Environment {
@@ -236,7 +311,10 @@ pub fn export_with_progress_and_publish_check(
                 &mut writer,
                 entry.stamp.size,
                 check,
-                &mut on_chunk,
+                &mut |bytes| {
+                    writing.bytes = writing.bytes.saturating_add(bytes);
+                    progress(writing);
+                },
             )
             .map_err(|error| path_error(&path, error))?;
             if identity(&file, &path)? != entry.stamp {
@@ -248,6 +326,8 @@ pub fn export_with_progress_and_publish_check(
                 size: entry.stamp.size,
                 sha256,
             });
+            writing.record_file(0);
+            progress(writing);
         }
         manifest.environments.push(environment);
     }
@@ -266,12 +346,32 @@ pub fn export_with_progress_and_publish_check(
         .map_err(|error| path_error(temporary.path(), error))?;
     check()?;
     {
+        progress(ExportProgress::new(ExportPhase::Verifying, total_bytes));
         let mut archive = open_zip(temporary.as_file_mut())?;
         let verified = read_manifest(&mut archive, password, check)?;
-        verify_payloads(&mut archive, &verified, password, check)?;
+        verify_payloads(
+            &mut archive,
+            &verified,
+            password,
+            check,
+            &mut |bytes, files| {
+                progress(ExportProgress {
+                    phase: ExportPhase::Verifying,
+                    bytes,
+                    total_bytes,
+                    files: Some(files),
+                });
+            },
+        )?;
     }
+    let mut checking = ExportProgress::new(ExportPhase::CheckingSource, None);
+    progress(checking);
     for tree in &trees {
-        if inventory(&tree.root, check)? != tree.entries {
+        if inventory(&tree.root, mode, check, &mut |bytes| {
+            checking.record_file(bytes);
+            progress(checking);
+        })? != tree.entries
+        {
             return Err(path_error(&tree.root, "数据目录在备份期间发生变化"));
         }
     }
@@ -302,7 +402,7 @@ pub fn open_verified(
     check()?;
     let (mut archive, guards) = read_archive(path)?;
     let manifest = read_manifest(&mut archive, password, check)?;
-    verify_payloads(&mut archive, &manifest, password, check)?;
+    verify_payloads(&mut archive, &manifest, password, check, &mut |_, _| {})?;
     Ok(VerifiedArchive {
         archive,
         _guards: guards,
@@ -454,7 +554,40 @@ fn restore_verified(
     Ok(())
 }
 
-fn inventory(root: &Path, check: &mut Check<'_>) -> Result<BTreeMap<String, SourceEntry>> {
+pub fn skip_source_entry(mode: BackupMode, relative: &Path, is_directory: bool) -> bool {
+    let mut components = relative.iter();
+    let Some(first) = components.next().and_then(|part| part.to_str()) else {
+        return false;
+    };
+    let second = components.next();
+    if !is_directory {
+        return second.is_none()
+            && TEMPORARY_NAMES
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(first));
+    }
+    if mode != BackupMode::Compact || components.next().is_some() {
+        return false;
+    }
+
+    // Restrict the filter to well-known cache directories immediately inside a standard Profile.
+    let standard_profile = first == "Default"
+        || first.strip_prefix("Profile ").is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        });
+    standard_profile
+        && matches!(
+            second.and_then(|part| part.to_str()),
+            Some("Cache" | "Code Cache" | "GPUCache" | "DawnGraphiteCache" | "DawnWebGPUCache")
+        )
+}
+
+fn inventory(
+    root: &Path,
+    mode: BackupMode,
+    check: &mut Check<'_>,
+    on_file: &mut dyn FnMut(u64),
+) -> Result<BTreeMap<String, SourceEntry>> {
     let mut entries = BTreeMap::new();
     let mut paths = Paths::default();
     let mut pending = vec![String::new()];
@@ -487,23 +620,20 @@ fn inventory(root: &Path, check: &mut Check<'_>) -> Result<BTreeMap<String, Sour
                 .map_err(|error| path_error(&item.path(), error))?;
             let is_directory = file_type.is_dir();
             let file = open_checked(&item.path(), is_directory)?;
-            if relative.is_empty()
-                && !is_directory
-                && TEMPORARY_NAMES
-                    .iter()
-                    .any(|temporary| temporary.eq_ignore_ascii_case(&name))
-            {
+            if skip_source_entry(mode, Path::new(&child), is_directory) {
                 continue;
             }
             paths.insert(&child, is_directory)?;
             if is_directory {
                 pending.push(child);
             } else {
+                let stamp = identity(&file, &item.path())?;
+                on_file(stamp.size);
                 entries.insert(
                     child,
                     SourceEntry {
                         directory: false,
-                        stamp: identity(&file, &item.path())?,
+                        stamp,
                     },
                 );
             }
@@ -568,15 +698,11 @@ fn read_manifest<R: Read + Seek>(
         return Err(format!("备份格式版本 {} 不受支持", version.version));
     }
     let mut manifest: Manifest = serde_json::from_slice(&bytes).map_err(json_error)?;
-    let expected_kind = if manifest.environments.is_empty() {
-        BackupKind::Config
-    } else {
-        BackupKind::Full
-    };
+    let has_environments = !manifest.environments.is_empty();
     if manifest.created_at == 0
         || manifest.encrypted != encrypted
-        || manifest.kind != expected_kind
-        || manifest.kind == BackupKind::Full && !encrypted
+        || matches!(manifest.kind, BackupKind::Full | BackupKind::Compact) != has_environments
+        || has_environments && !encrypted
         || !valid_sha256(&manifest.config_sha256)
     {
         return Err("备份清单的类型、加密方式或必要字段不一致".into());
@@ -671,7 +797,10 @@ fn verify_payloads<R: Read + Seek>(
     manifest: &Manifest,
     password: Option<&str>,
     check: &mut Check<'_>,
+    progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
     for (index, environment) in manifest.environments.iter().enumerate() {
         for (file_index, file) in environment.files.iter().enumerate() {
             let name = payload_name(index, file_index);
@@ -682,8 +811,13 @@ fn verify_payloads<R: Read + Seek>(
                 file,
                 &mut io::sink(),
                 check,
-                &mut |_| {},
+                &mut |chunk| {
+                    bytes = bytes.saturating_add(chunk);
+                    progress(bytes, files);
+                },
             )?;
+            files += 1;
+            progress(bytes, files);
         }
     }
     Ok(())

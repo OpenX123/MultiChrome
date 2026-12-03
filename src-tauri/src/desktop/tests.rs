@@ -1,5 +1,60 @@
 use super::*;
 
+#[cfg(feature = "native-ui")]
+#[test]
+fn update_snapshot_preserves_committed_data_and_reserves_the_backend() {
+    let directory = tempfile::tempdir().unwrap();
+    let native = NativeDesktop::open(directory.path().to_owned()).unwrap();
+    native.save_compact_mode(true).unwrap();
+    native.0.working.store(true, Ordering::Release);
+    assert!(native.reserve_update().is_err());
+    assert!(native.0.working.load(Ordering::Acquire));
+    native.0.working.store(false, Ordering::Release);
+
+    let path = native.reserve_update().unwrap();
+    assert!(path.starts_with(directory.path().join("update-backups")));
+    assert!(Store::at(path).unwrap().compact_mode().unwrap());
+    assert!(native.save_compact_mode(false).is_err());
+    assert!(native.request(json!({"type": "removeGroup", "id": "example"})).is_err());
+    native.release_update();
+    native.save_compact_mode(false).unwrap();
+    assert!(!native.compact_mode().unwrap());
+}
+
+#[cfg(feature = "native-ui")]
+#[test]
+fn native_backend_reads_legacy_data_and_persists_desktop_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("chromedesk.sqlite3");
+    {
+        let mut legacy = Store::at(&database).unwrap();
+        legacy.put_group(&crate::store::Group {
+            id: "legacy".into(),
+            name: "Original group".into(),
+            color: "#276749".into(),
+        }).unwrap();
+    }
+
+    let native = NativeDesktop::open(directory.path().to_owned()).unwrap();
+    let state = native.request(json!({"type": "state"})).unwrap();
+    assert_eq!(state["groups"][0]["id"], "legacy");
+    assert!(!native.compact_mode().unwrap());
+    native.save_compact_mode(true).unwrap();
+    assert_eq!(native.account_sort_mode().unwrap(), "name");
+    native.save_account_sort_mode("manual").unwrap();
+    native.request(json!({
+        "type": "saveGroup",
+        "group": {"id": "legacy", "name": "Edited in GPUI", "color": "#276749"}
+    })).unwrap();
+    drop(native);
+
+    let mut reopened = Store::at(&database).unwrap();
+    assert_eq!(reopened.config().unwrap().groups[0].name, "Edited in GPUI");
+    let reopened = NativeDesktop::open(directory.path().to_owned()).unwrap();
+    assert!(reopened.compact_mode().unwrap());
+    assert_eq!(reopened.account_sort_mode().unwrap(), "manual");
+}
+
 #[test]
 fn archiving_a_profile_only_updates_chromedesk_metadata() {
     let temp = tempfile::tempdir().unwrap();
@@ -245,6 +300,65 @@ fn management_zip_import_and_rollback_through_desktop_requests() {
             .environments
             .is_empty()
     );
+}
+
+#[test]
+fn compact_backup_requests_estimate_export_and_restore_the_same_payload() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("chrome-data");
+    let cache = root.join("Default/Cache");
+    let offline = root.join("Default/Service Worker/CacheStorage");
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&offline).unwrap();
+    fs::write(cache.join("fixture"), b"rebuildable").unwrap();
+    fs::write(offline.join("fixture"), b"offline").unwrap();
+    let exe = temp.path().join("chrome.exe");
+    fs::write(&exe, b"fixture").unwrap();
+    let core = Core::new(Store::at(":memory:").unwrap(), temp.path().to_path_buf());
+    core.store
+        .lock()
+        .unwrap()
+        .put_environment(&Environment {
+            id: "fixture".into(),
+            name: "备份样本".into(),
+            chrome_exe_path: exe.display().to_string(),
+            user_data_dir: root.display().to_string(),
+            ..Environment::default()
+        })
+        .unwrap();
+    let request = |value| {
+        core.request(serde_json::from_value(value).unwrap())
+            .unwrap()
+    };
+    let full = request(json!({"type":"estimateBackup","ids":["fixture"]}));
+    let compact = request(json!({"type":"estimateBackup","ids":["fixture"],"mode":"compact"}));
+    assert_eq!(full["bytes"], b"rebuildableoffline".len());
+    assert_eq!(compact["bytes"], b"offline".len());
+
+    let path = temp.path().join("compact.zip");
+    let password = "fixture-passphrase";
+    request(
+        json!({"type":"exportBackup","path":path,"password":password,
+        "ids":["fixture"],"mode":"compact"}),
+    );
+    finished(&core);
+    let view = request(json!({"type":"inspectBackup","path":path,"password":password}));
+    assert_eq!(view["kind"], "compact");
+    assert_eq!(view["encrypted"], true);
+    assert_eq!(view["environments"][0]["bytes"], compact["bytes"]);
+
+    let restored = temp.path().join("restored");
+    request(
+        json!({"type":"restoreBackup","path":path,"password":password,"importConfig":false,
+        "destinations":[{"id":"fixture","path":restored}]}),
+    );
+    finished(&core);
+    assert_eq!(
+        fs::read(restored.join("Default/Service Worker/CacheStorage/fixture")).unwrap(),
+        b"offline"
+    );
+    assert!(!restored.join("Default/Cache").exists());
+    assert_eq!(fs::read(cache.join("fixture")).unwrap(), b"rebuildable");
 }
 
 #[test]

@@ -80,8 +80,8 @@ export function SnapshotEntry({ title, createdAt, environmentCount, action }: { 
   </div>
 }
 
-export function SettingsEntry({ icon, title, description, onClick }: { icon: ReactNode; title: string; description: string; onClick: () => void }) {
-  return <button className="settings-entry" onClick={onClick}>
+export function SettingsEntry({ icon, title, description, disabled, onClick }: { icon: ReactNode; title: string; description: string; disabled?: boolean; onClick: () => void }) {
+  return <button className="settings-entry" disabled={disabled} onClick={onClick}>
     <div className="snapshot-symbol">{icon}</div>
     <div className="entry-copy"><strong>{title}</strong><span>{description}</span></div>
     <ChevronRight size={16} className="muted" />

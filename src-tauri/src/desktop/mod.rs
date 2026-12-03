@@ -23,6 +23,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
+#[cfg(feature = "desktop")]
 use tauri::{Manager, State};
 
 type Reply = Result<Value, String>;
@@ -35,6 +36,7 @@ struct Core {
     profile_cache: Mutex<HashMap<PathBuf, CachedProfiles>>,
     gate: Mutex<()>,
     working: AtomicBool,
+    updating: AtomicBool,
     data_dir: PathBuf,
 }
 
@@ -241,8 +243,13 @@ impl Core {
             profile_cache: Mutex::default(),
             gate: Mutex::default(),
             working: AtomicBool::new(false),
+            updating: AtomicBool::new(false),
             data_dir,
         })
+    }
+
+    fn busy(&self) -> bool {
+        self.working.load(Ordering::Acquire) || self.updating.load(Ordering::Acquire)
     }
 
     fn profile_metadata(&self, root: &Path) -> Vec<Value> {
@@ -611,13 +618,16 @@ impl Core {
             Request::InspectBackup { path, password } => {
                 return self.inspect_backup(&path, password.as_deref());
             }
-            Request::EstimateBackup { ids, path } => {
-                return self.estimate_backup(&ids, path.as_deref());
+            Request::EstimateBackup { ids, path, mode } => {
+                return self.estimate_backup(&ids, path.as_deref(), mode);
+            }
+            Request::BackupDestinationSpace { path } => {
+                return Ok(archive::backup_destination_space(&path));
             }
             other => other,
         };
         let _guard = self.gate.lock().unwrap();
-        if self.working.load(Ordering::Acquire) {
+        if self.busy() {
             return Err("已有任务运行，请等待完成或取消待执行项目".into());
         }
         match request {
@@ -691,9 +701,10 @@ impl Core {
                 path,
                 password,
                 ids,
+                mode,
                 close_running,
                 reopen,
-            } => self.export_backup(path, password, ids, close_running, reopen),
+            } => self.export_backup(path, password, ids, mode, close_running, reopen),
             Request::RestoreBackup {
                 path,
                 password,
@@ -723,6 +734,119 @@ fn job_targets(targets: &[Environment]) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(feature = "native-ui")]
+#[derive(Clone)]
+pub struct NativeDesktop(Arc<Core>);
+
+#[cfg(feature = "native-ui")]
+impl NativeDesktop {
+    pub fn open(data_dir: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
+        let store = Store::at(data_dir.join("chromedesk.sqlite3"))?;
+        Ok(Self(Core::new(store, data_dir)))
+    }
+
+    pub fn start_background(&self, restore_on_start: bool) {
+        self.0.start_refresh(restore_on_start);
+    }
+
+    pub fn reserve_update(&self) -> Result<PathBuf, String> {
+        let _gate = self.0.gate.lock().unwrap();
+        if self.0.busy() {
+            return Err("已有任务运行，请等待完成后更新".into());
+        }
+        let backup = self.0.store.lock().unwrap()
+            .backup_for_update(&self.0.data_dir.join("update-backups"))
+            .map_err(|error| format!("无法备份本地数据库：{error}"))?;
+        self.0.updating.store(true, Ordering::Release);
+        Ok(backup)
+    }
+
+    pub fn release_update(&self) {
+        self.0.updating.store(false, Ordering::Release);
+    }
+
+    pub fn request(&self, value: Value) -> Result<Value, String> {
+        let request: Request = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        let is_state = matches!(request, Request::State);
+        let mut response = self.0.request(request)?;
+        if is_state {
+            let live = self.0.live.read().unwrap();
+            let roots: Vec<_> = live.as_deref().unwrap_or_default().iter()
+                .filter_map(|instance| instance.root.as_deref()).collect();
+            response["runningRoots"] = json!(roots);
+        }
+        Ok(response)
+    }
+
+    pub fn compact_mode(&self) -> Result<bool, String> {
+        self.0.store.lock().unwrap().compact_mode()
+    }
+
+    pub fn save_compact_mode(&self, compact: bool) -> Result<(), String> {
+        self.write_preference(|store| store.save_compact_mode(compact))
+    }
+
+    pub fn minimize_to_tray(&self) -> Result<bool, String> {
+        Ok(self.0.store.lock().unwrap().settings()?.minimize_to_tray)
+    }
+
+    pub fn account_sort_mode(&self) -> Result<String, String> {
+        self.0.store.lock().unwrap().account_sort_mode()
+    }
+
+    pub fn save_account_sort_mode(&self, mode: &str) -> Result<(), String> {
+        self.write_preference(|store| store.save_account_sort_mode(mode))
+    }
+
+    fn write_preference(&self, write: impl FnOnce(&Store) -> Result<(), String>) -> Result<(), String> {
+        let _gate = self.0.gate.lock().unwrap();
+        if self.0.updating.load(Ordering::Acquire) {
+            return Err("MultiChrome 正在更新".into());
+        }
+        write(&self.0.store.lock().unwrap())
+    }
+}
+
+#[cfg(feature = "account-preview")]
+#[derive(Clone)]
+pub struct AccountPreview(Arc<Core>);
+
+#[cfg(feature = "account-preview")]
+impl AccountPreview {
+    pub fn load() -> Result<Self, String> {
+        let data_dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法定位本地应用数据")?)
+            .join("local.chromedesk.desktop");
+        let store = Store::account_preview_snapshot(&data_dir.join("chromedesk.sqlite3"))?;
+        let core = Core::new(store, data_dir);
+        let _ = core.scan();
+        Ok(Self(core))
+    }
+
+    pub fn state(&self) -> Result<Value, String> {
+        let mut state = self.0.request(Request::State)?;
+        let live = self.0.live.read().unwrap();
+        let roots: Vec<_> = live
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|instance| instance.root.as_deref())
+            .collect();
+        state["runningRoots"] = json!(roots);
+        Ok(state)
+    }
+
+    pub fn open(&self, ids: &[String]) -> Result<(), String> {
+        self.0.request(Request::OperateAccounts {
+            ids: ids.to_vec(),
+            action: request::AccountAction::Open,
+            group_id: None,
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "desktop")]
 #[tauri::command]
 async fn api(core: State<'_, Arc<Core>>, request: Request) -> Reply {
     let core = Arc::clone(&core);
@@ -731,6 +855,7 @@ async fn api(core: State<'_, Arc<Core>>, request: Request) -> Reply {
         .map_err(|error| format!("后台任务异常：{error}"))?
 }
 
+#[cfg(feature = "desktop")]
 fn show_main(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -739,6 +864,7 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -770,7 +896,7 @@ pub fn run() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
-            core.start_refresh();
+            core.start_refresh(true);
             Ok(())
         })
         .on_window_event(|window, event| {
