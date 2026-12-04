@@ -198,10 +198,13 @@ impl TableDelegate for AccountTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        div().id(("account-table-row", row)).when(
-            matches!(self.rows.get(row), Some(ViewRow::Group(_))),
-            |row| row.bg(cx.theme().secondary),
-        )
+        if let Some(ViewRow::Group(group)) = self.rows.get(row) {
+            let background = cx.theme().tokens.table_head.opacity(0.65);
+            return div()
+                .id(format!("account-group-{}", group.key))
+                .bg(background);
+        }
+        div().id(("account-table-row", row))
     }
 
     fn render_th(
@@ -260,34 +263,54 @@ impl TableDelegate for AccountTable {
             let home = self.home.clone();
             let key = group.key.clone();
             let action = if group.collapsed { "展开" } else { "折叠" };
-            let toggle = Button::new(("account-view-group-row", row))
+            let label = format!("{action}{}，{} 个账号", group.label, group.count);
+            let chevron = if group.collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            };
+            let theme = cx.theme();
+            return Button::new("account-view-group-toggle")
                 .ghost()
                 .small()
-                .max_w_full()
-                .icon(
-                    Icon::new(if group.collapsed {
-                        IconName::ChevronRight
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .small(),
-                )
+                .w_full()
+                .h(px(26.))
+                .px(px(6.))
                 .child(
                     div()
+                        .w_full()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(13.))
-                        .font_semibold()
-                        .child(group.label.clone()),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(chevron)
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .font_semibold()
+                                .child(group.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .rounded_full()
+                                .bg(theme.muted)
+                                .px(px(6.))
+                                .text_size(px(12.))
+                                .text_color(theme.muted_foreground)
+                                .child(group.count.to_string()),
+                        ),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(12.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(group.count.to_string()),
-                )
-                .accessibility_label(format!("{action}{}，{} 个账号", group.label, group.count))
+                .aria_expanded(!group.collapsed)
+                .accessibility_label(label.clone())
+                .tooltip(label)
                 .on_click(move |_, _, cx| {
                     let _ = home.update(cx, |home, cx| {
                         let mut view = home.view.clone();
@@ -296,13 +319,7 @@ impl TableDelegate for AccountTable {
                         }
                         home.set_view(view, false, cx);
                     });
-                });
-            return div()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_start()
-                .child(toggle)
+                })
                 .into_any_element();
         }
         let Some((account_index, account)) = self.visible_account(row) else {
@@ -1579,7 +1596,13 @@ impl Render for AccountHome {
                     .when(has_rows, |area| {
                         area.child(
                             DataTable::new(&self.table)
-                                .with_size(px(if compact { 34. } else { 53. }))
+                                .with_size(px(if compact {
+                                    34.
+                                } else if self.view.group_by.is_some() {
+                                    48.
+                                } else {
+                                    53.
+                                }))
                                 .header_row_height(px(36.))
                                 .bordered(true),
                         )

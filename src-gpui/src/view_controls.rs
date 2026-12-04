@@ -8,6 +8,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     popover::Popover,
+    radio::{Radio, RadioGroup},
     select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
 };
 use gpui_kit::{
@@ -382,42 +383,35 @@ impl ViewControls {
     }
 
     fn group_panel(&self, owner: &WeakEntity<Self>, cx: &App) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("按一个字段分组，可展开或折叠各组。"),
-            )
-            .child(div().flex().flex_wrap().gap_2().children(
-                GroupBy::ALL.into_iter().enumerate().map(|(index, group)| {
-                    action(
-                        owner,
-                        ("account-group-by", index),
-                        group.label(),
-                        move |state, cx| {
-                            if state.view.group_by != Some(group) {
-                                state.view.group_by = Some(group);
-                                state.view.collapsed.clear();
-                                state.changed(false, cx);
-                            }
-                        },
-                    )
-                    .when(self.view.group_by == Some(group), |button| button.primary())
-                }),
-            ))
-            .child(
-                action(owner, "account-group-none", "清除分组", |state, cx| {
-                    state.view.group_by = None;
-                    state.view.collapsed.clear();
-                    state.changed(false, cx);
-                })
-                .ghost()
-                .disabled(self.view.group_by.is_none()),
-            )
+        let options = [None].into_iter().chain(GroupBy::ALL.map(Some));
+        let selected = options
+            .clone()
+            .position(|group| group == self.view.group_by);
+        let owner = owner.clone();
+        RadioGroup::vertical("account-group-by")
+            .selected_index(selected)
+            .children(options.clone().enumerate().map(|(index, group)| {
+                Radio::new(index)
+                    .label(group.map_or("不分组", GroupBy::label))
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .when(selected == Some(index), |radio| {
+                        radio.bg(cx.theme().secondary)
+                    })
+            }))
+            .on_change(move |index, _, cx| {
+                if let Some(group) = options.clone().nth(*index) {
+                    let _ = owner.update(cx, |state, cx| {
+                        if state.view.group_by != group {
+                            state.view.group_by = group;
+                            state.view.collapsed.clear();
+                            state.changed(false, cx);
+                        }
+                    });
+                }
+            })
     }
 
     fn filter_panel(&self, owner: &WeakEntity<Self>, cx: &App) -> impl IntoElement {
@@ -749,7 +743,7 @@ impl ViewControls {
             Panel::Sort => self.sort_panel(owner, cx).into_any_element(),
         };
         div()
-            .w(px(430.))
+            .w(px(if panel == Panel::Group { 245. } else { 430. }))
             .max_w_full()
             .flex()
             .flex_col()
@@ -759,7 +753,16 @@ impl ViewControls {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_sm().font_semibold().child(panel.label()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(if panel == Panel::Group {
+                                "分组依据"
+                            } else {
+                                panel.label()
+                            }),
+                    )
                     .child(
                         action(owner, "account-view-close", "关闭", |state, cx| {
                             state.panel = None;
@@ -793,6 +796,11 @@ impl Render for ViewControls {
                     };
                     let label = if panel == Panel::Sort && self.view.is_manual() {
                         "排序 · 手动".to_owned()
+                    } else if panel == Panel::Group {
+                        self.view.group_by.map_or_else(
+                            || panel.label().to_owned(),
+                            |group| format!("分组 · {}", group.label()),
+                        )
                     } else if count > 0 {
                         format!("{} · {count}", panel.label())
                     } else {
