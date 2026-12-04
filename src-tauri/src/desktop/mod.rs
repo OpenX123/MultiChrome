@@ -799,6 +799,14 @@ impl NativeDesktop {
         self.write_preference(|store| store.save_account_sort_mode(mode))
     }
 
+    pub fn account_view(&self) -> Result<Option<Value>, String> {
+        self.0.store.lock().unwrap().account_view()
+    }
+
+    pub fn save_account_view(&self, view: &Value) -> Result<(), String> {
+        self.write_preference(|store| store.save_account_view(view))
+    }
+
     fn write_preference(&self, write: impl FnOnce(&Store) -> Result<(), String>) -> Result<(), String> {
         let _gate = self.0.gate.lock().unwrap();
         if self.0.updating.load(Ordering::Acquire) {

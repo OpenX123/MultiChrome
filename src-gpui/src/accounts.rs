@@ -1,9 +1,9 @@
 use crate::{
-    account_model::{
-        Account, Accounts, Filters, Group, NO_DOMAIN, Scope, UNGROUPED, reordered_ids,
-    },
+    account_model::{Account, Accounts, Group, UNGROUPED, reordered_ids},
+    account_view::{AccountView, FilterField, FilterMode, FilterOp, FilterRule, ViewRow},
     backend::Backend,
     settings_page::CompactView,
+    view_controls::{ViewControls, ViewControlsEvent},
 };
 use chrono::{Local, TimeZone};
 use gpui_kit::base::StyledExt;
@@ -13,14 +13,18 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
     select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
-    table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
+    table::{Column, DataTable, TableDelegate, TableState},
 };
 use gpui_kit::{
-    AnyElement, App, Context, Entity, Focusable, IntoElement, KeyDownEvent, ParentElement, Render,
-    Role, SharedString, Styled, WeakEntity, Window, div, prelude::*, px, rgb,
+    AnyElement, App, Context, Div, Entity, EventEmitter, Focusable, IntoElement, KeyDownEvent,
+    ParentElement, Render, Role, SharedString, Stateful, Styled, WeakEntity, Window, div,
+    prelude::*, px,
 };
 use serde_json::{Value, json};
-use std::{cmp::Ordering, collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Clone)]
 struct Choice(String, SharedString);
@@ -50,42 +54,57 @@ fn choices(items: Vec<Choice>, window: &mut Window, cx: &mut App) -> Entity<Choi
             window,
             cx,
         )
+        .searchable(true)
     })
 }
 
-fn chosen(select: &Entity<Choices>, cx: &App) -> String {
-    select
-        .read(cx)
-        .selected_value()
-        .cloned()
-        .unwrap_or_default()
-}
-
-#[derive(Copy, Clone)]
-enum SortMode {
-    Column(usize),
-    Domain,
-    Recent,
-    Manual,
-}
-
-impl SortMode {
-    fn from_preference(value: &str) -> Self {
-        match value {
-            "domain" => Self::Domain,
-            "recent" => Self::Recent,
-            "manual" => Self::Manual,
-            _ => Self::Column(1),
-        }
+fn group_counts(data: &Accounts, include_archived: bool) -> HashMap<Option<&str>, usize> {
+    let mut counts = HashMap::new();
+    for row in data
+        .rows
+        .iter()
+        .filter(|row| include_archived || !row.archived)
+    {
+        *counts.entry(row.group_id.as_deref()).or_insert(0) += 1;
     }
+    counts
+}
+
+fn account_columns(name_width: f32, expanded: bool) -> Vec<Column> {
+    let mut columns = vec![
+        Column::new("selection", "").width(38.).resizable(false),
+        Column::new("account", "账号 / 邮箱")
+            .width(name_width)
+            .resizable(false),
+        Column::new("group", "分组").width(104.).resizable(false),
+        Column::new("status", "环境状态")
+            .width(106.)
+            .resizable(false),
+    ];
+    if expanded {
+        columns.push(
+            Column::new("environment", "所属环境")
+                .width(120.)
+                .resizable(false),
+        );
+        columns.push(
+            Column::new("recent", "最近打开")
+                .width(140.)
+                .resizable(false),
+        );
+    }
+    columns.push(Column::new("action", "操作").width(80.).resizable(false));
+    columns
 }
 
 struct AccountTable {
     data: Arc<Accounts>,
+    rows: Vec<ViewRow>,
     indices: Vec<usize>,
-    columns: [Column; 8],
-    sort: SortMode,
-    descending: bool,
+    matched_count: usize,
+    columns: Vec<Column>,
+    name_width: f32,
+    expanded: bool,
     selection: Entity<Selection>,
     home: WeakEntity<AccountHome>,
 }
@@ -94,118 +113,69 @@ impl AccountTable {
     fn new(selection: Entity<Selection>, home: WeakEntity<AccountHome>) -> Self {
         Self {
             data: Arc::new(Accounts::default()),
+            rows: Vec::new(),
             indices: Vec::new(),
-            columns: [
-                Column::new("selection", "").width(42.).resizable(false),
-                Column::new("name", "账号").width(155.).ascending(),
-                Column::new("email", "邮箱").width(222.).sortable(),
-                Column::new("group", "分组").width(120.).sortable(),
-                Column::new("profile", "Chrome 资料").width(138.).sortable(),
-                Column::new("environment", "环境").width(116.).sortable(),
-                Column::new("status", "状态").width(90.).sortable(),
-                Column::new("last-opened", "最近打开")
-                    .width(145.)
-                    .sortable(),
-            ],
-            sort: SortMode::Column(1),
-            descending: false,
+            matched_count: 0,
+            columns: account_columns(220., false),
+            name_width: 220.,
+            expanded: false,
             selection,
             home,
         }
     }
 
     fn visible_account(&self, row: usize) -> Option<(usize, &Account)> {
-        let index = *self.indices.get(row)?;
+        let ViewRow::Account(index) = *self.rows.get(row)? else {
+            return None;
+        };
         Some((index, self.data.rows.get(index)?))
     }
 
-    fn filter(&mut self, scope: &Scope, filters: &Filters) {
+    fn filter(&mut self, view: &AccountView, query: &str) {
         let now = Local::now();
         let today = now
             .date_naive()
             .and_hms_opt(0, 0, 0)
             .and_then(|time| Local.from_local_datetime(&time).earliest())
             .map_or(now.timestamp() - 86400, |time| time.timestamp());
-        self.indices.clear();
-        self.indices
-            .extend(self.data.rows.iter().enumerate().filter_map(|(i, row)| {
-                filters
-                    .matches(scope, row, now.timestamp(), today)
-                    .then_some(i)
-            }));
-        self.sort_visible();
+        let projection = view.project(&self.data, query, now.timestamp(), today);
+        self.indices = projection.visible_indices;
+        self.rows = projection.rows;
+        self.matched_count = projection.matched_count;
     }
 
-    fn sort_visible(&mut self) {
-        let data = &self.data;
-        let sort = self.sort;
-        let descending = self.descending;
-        self.indices.sort_by(|&left, &right| {
-            let a = &data.rows[left];
-            let b = &data.rows[right];
-            let order = match sort {
-                SortMode::Domain => {
-                    let missing = a.domain.is_empty().cmp(&b.domain.is_empty());
-                    if missing != Ordering::Equal {
-                        return missing;
-                    }
-                    a.domain.cmp(&b.domain)
-                }
-                SortMode::Recent | SortMode::Column(7) => {
-                    let missing = a.last_opened.is_none().cmp(&b.last_opened.is_none());
-                    if missing != Ordering::Equal {
-                        return missing;
-                    }
-                    a.last_opened.cmp(&b.last_opened)
-                }
-                SortMode::Manual => a
-                    .sort_order
-                    .unwrap_or(i64::MAX)
-                    .cmp(&b.sort_order.unwrap_or(i64::MAX)),
-                SortMode::Column(column) => Self::cell(a, column)
-                    .to_lowercase()
-                    .cmp(&Self::cell(b, column).to_lowercase()),
-            };
-            let order = if descending && !matches!(sort, SortMode::Manual) {
-                order.reverse()
-            } else {
-                order
-            };
-            order
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+    fn reorder_scope(&self, id: &str) -> Vec<usize> {
+        self.rows
+            .split(|row| matches!(row, ViewRow::Group(_)))
+            .find(|rows| {
+                rows.iter()
+                    .any(|row| matches!(row, ViewRow::Account(i) if self.data.rows[*i].id == id))
+            })
+            .into_iter()
+            .flatten()
+            .filter_map(|row| match row {
+                ViewRow::Account(i) => Some(*i),
+                _ => None,
+            })
+            .collect()
     }
 
     fn display(row: &Account, column: usize) -> String {
-        if column == 7 {
+        if column == 5 {
             return row
                 .last_opened
-                .and_then(|timestamp| Local.timestamp_opt(timestamp, 0).single())
+                .and_then(|time| Local.timestamp_opt(time, 0).single())
                 .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
                 .unwrap_or_else(|| "—".into());
         }
-        let text = Self::cell(row, column);
-        if text.is_empty() {
-            "—".into()
-        } else {
-            text.to_owned()
-        }
-    }
-
-    fn cell(row: &Account, column: usize) -> &str {
         match column {
             1 => &row.name,
-            2 => &row.email,
-            3 => &row.group,
-            4 => &row.profile,
-            5 => &row.environment,
-            6 if row.archived => "已归档",
-            6 if !row.available => "资料不可用",
-            6 if row.running => "运行中",
-            6 => "未运行",
+            2 => &row.group,
+            3 => row.environment_status.label(),
+            4 => &row.environment,
             _ => "",
         }
+        .into()
     }
 }
 
@@ -215,29 +185,23 @@ impl TableDelegate for AccountTable {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.indices.len()
+        self.rows.len()
     }
 
     fn column(&self, index: usize, _: &App) -> Column {
         self.columns[index].clone()
     }
 
-    fn perform_sort(
+    fn render_tr(
         &mut self,
-        column: usize,
-        sort: ColumnSort,
+        row: usize,
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
-    ) {
-        self.sort = SortMode::Column(if sort == ColumnSort::Default {
-            1
-        } else {
-            column
-        });
-        self.descending = sort == ColumnSort::Descending;
-        self.sort_visible();
-        let _ = self.home.update(cx, |_, cx| cx.notify());
-        cx.notify();
+    ) -> Stateful<Div> {
+        div().id(("account-table-row", row)).when(
+            matches!(self.rows.get(row), Some(ViewRow::Group(_))),
+            |row| row.bg(cx.theme().secondary),
+        )
     }
 
     fn render_th(
@@ -248,6 +212,8 @@ impl TableDelegate for AccountTable {
     ) -> impl IntoElement {
         if column != 0 {
             return div()
+                .text_size(px(13.))
+                .text_color(cx.theme().muted_foreground)
                 .child(self.columns[column].name.clone())
                 .into_any_element();
         }
@@ -256,6 +222,7 @@ impl TableDelegate for AccountTable {
         let table = cx.entity().downgrade();
         Checkbox::new("select-visible")
             .accessibility_label("选择当前结果")
+            .disabled(row_count == 0)
             .checked(row_count > 0 && selected == row_count)
             .indeterminate(selected > 0 && selected < row_count)
             .on_click(move |checked, _, cx| {
@@ -286,15 +253,73 @@ impl TableDelegate for AccountTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if let Some(ViewRow::Group(group)) = self.rows.get(row) {
+            if column != 1 {
+                return div().into_any_element();
+            }
+            let home = self.home.clone();
+            let key = group.key.clone();
+            let action = if group.collapsed { "展开" } else { "折叠" };
+            let toggle = Button::new(("account-view-group-row", row))
+                .ghost()
+                .small()
+                .max_w_full()
+                .icon(
+                    Icon::new(if group.collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .small(),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .font_semibold()
+                        .child(group.label.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(group.count.to_string()),
+                )
+                .accessibility_label(format!("{action}{}，{} 个账号", group.label, group.count))
+                .on_click(move |_, _, cx| {
+                    let _ = home.update(cx, |home, cx| {
+                        let mut view = home.view.clone();
+                        if !view.collapsed.remove(&key) {
+                            view.collapsed.insert(key.clone());
+                        }
+                        home.set_view(view, false, cx);
+                    });
+                });
+            return div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_start()
+                .child(toggle)
+                .into_any_element();
+        }
         let Some((account_index, account)) = self.visible_account(row) else {
             return div().into_any_element();
+        };
+        let account_label = || {
+            format!(
+                "{} · {} · {}",
+                account.name, account.environment, account.profile
+            )
         };
         if column == 0 {
             let selection = self.selection.clone();
             let id = account.id.clone();
             let table = cx.entity().downgrade();
             return Checkbox::new(("account-selection", account_index))
-                .accessibility_label(format!("选择 {}", account.name))
+                .accessibility_label(format!("选择 {}", account_label()))
                 .checked(selection.read(cx).contains(&id))
                 .on_click(move |checked, _, cx| {
                     selection.update(cx, |selection, cx| {
@@ -309,25 +334,100 @@ impl TableDelegate for AccountTable {
                 })
                 .into_any_element();
         }
-        let text = Self::display(account, column);
+        if column == 1 {
+            let home = self.home.clone();
+            let id = account.id.clone();
+            let compact = cx.try_global::<CompactView>().is_some_and(|mode| mode.0);
+            let subtitle = if account.email.is_empty() || account.email == account.name {
+                account.profile.clone()
+            } else {
+                account.email.clone()
+            };
+            return div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .items_start()
+                .child(
+                    Button::new(("account-details", account_index))
+                        .ghost()
+                        .xsmall()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .truncate()
+                                .child(account.name.clone()),
+                        )
+                        .accessibility_label(format!("查看 {} 的详情", account_label()))
+                        .tooltip(account_label())
+                        .justify_start()
+                        .max_w_full()
+                        .on_click(move |_, _, cx| {
+                            let _ = home.update(cx, |home, cx| {
+                                home.form = Some(Form::Details(id.clone()));
+                                home.error = None;
+                                cx.notify();
+                            });
+                        }),
+                )
+                .when(!compact, |cell| {
+                    cell.child(
+                        div()
+                            .pl_1()
+                            .max_w_full()
+                            .text_size(px(12.))
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(subtitle),
+                    )
+                })
+                .into_any_element();
+        }
+        if column + 1 == self.columns.len() {
+            let home = self.home.clone();
+            let id = account.id.clone();
+            let busy = home.upgrade().is_some_and(|home| home.read(cx).busy);
+            let action = if account.archived { "restore" } else { "open" };
+            return Button::new(("account-action", account_index))
+                .small()
+                .label(if account.archived {
+                    "恢复"
+                } else if account.available {
+                    "打开"
+                } else {
+                    "不可用"
+                })
+                .disabled(busy || (!account.archived && !account.available))
+                .accessibility_label(format!(
+                    "{} {}",
+                    if account.archived { "恢复" } else { "打开" },
+                    account_label()
+                ))
+                .on_click(move |_, window, cx| {
+                    let _ = home.update(cx, |home, cx| {
+                        home.operate(action, vec![id.clone()], None, window, cx)
+                    });
+                })
+                .into_any_element();
+        }
         div()
+            .text_size(px(13.))
             .truncate()
-            .when(column == 1, |cell| cell.font_semibold())
-            .when(
-                column == 6 && account.running && !account.archived,
-                |cell| cell.text_color(rgb(0x13764e)),
-            )
-            .child(text)
+            .child(Self::display(account, column))
             .into_any_element()
     }
 
     fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {
         let (_, account) = self.visible_account(row)?;
-        (column != 0).then(|| Self::display(account, column).into())
+        (column != 0 && column + 1 != self.columns.len())
+            .then(|| Self::display(account, column).into())
     }
 }
 
 enum Form {
+    Groups,
+    Details(String),
     Group {
         id: Option<String>,
         color: String,
@@ -343,175 +443,108 @@ enum Form {
 pub(crate) struct AccountHome {
     backend: Backend,
     search: Entity<InputState>,
-    name: Entity<InputState>,
-    email: Entity<InputState>,
     group_name: Entity<InputState>,
+    group_query: Entity<InputState>,
     table: Entity<TableState<AccountTable>>,
     selection: Entity<Selection>,
-    scope: Scope,
-    domain: Entity<Choices>,
-    group_filter: Entity<Choices>,
-    archive: Entity<Choices>,
-    history: Entity<Choices>,
-    sort: Entity<Choices>,
+    view: AccountView,
+    controls: Entity<ViewControls>,
     move_group: Entity<Choices>,
-    advanced: bool,
     choices_dirty: bool,
     form: Option<Form>,
     status: Option<String>,
+    tracked_job: Option<String>,
+    job_feedback: Option<String>,
     error: Option<String>,
     scan_error: Option<String>,
     loading: bool,
     busy: bool,
 }
 
+pub(crate) enum AccountHomeEvent {
+    ShowJob(String),
+}
+
+impl EventEmitter<AccountHomeEvent> for AccountHome {}
+
 impl AccountHome {
     pub(crate) fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索账号、邮箱、资料或分组"));
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("账号名称关键词"));
-        let email = cx.new(|cx| InputState::new(window, cx).placeholder("完整邮箱关键词"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索账号、邮箱、Profile 或环境"));
         let group_name = cx.new(|cx| InputState::new(window, cx).placeholder("例如 项目协作"));
+        let group_query = cx.new(|cx| InputState::new(window, cx).placeholder("查找分组名称"));
+        cx.subscribe(&group_query, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let selection = cx.new(|_| Selection::new());
         let parent = cx.entity().downgrade();
-        let stored_sort = backend.account_sort_mode();
+        let (view, view_error) = match backend.account_view() {
+            Ok(Some(value)) => match serde_json::from_value::<AccountView>(value) {
+                Ok(view) => (view, None),
+                Err(_) => (
+                    AccountView::from_legacy_sort(&backend.account_sort_mode()),
+                    Some("无法读取已保存的账号视图".into()),
+                ),
+            },
+            Ok(None) => (
+                AccountView::from_legacy_sort(&backend.account_sort_mode()),
+                None,
+            ),
+            Err(error) => (
+                AccountView::from_legacy_sort(&backend.account_sort_mode()),
+                Some(error),
+            ),
+        };
+        let controls = cx.new(|_| ViewControls::new(view.clone()));
+        cx.subscribe(
+            &controls,
+            |home, _, ViewControlsEvent::Changed(view), cx| {
+                home.apply_view_change(view.clone(), true, cx);
+            },
+        )
+        .detach();
         let table = cx.new(|cx| {
-            let mut delegate = AccountTable::new(selection.clone(), parent);
-            delegate.sort = SortMode::from_preference(&stored_sort);
-            delegate.descending = stored_sort == "recent";
+            let delegate = AccountTable::new(selection.clone(), parent);
             TableState::new(delegate, window, cx)
+                .row_selectable(false)
+                .cell_selectable(false)
                 .col_selectable(false)
                 .col_movable(false)
         });
-        let domain = choices(vec![choice("", "全部域名")], window, cx);
-        let group_filter = choices(vec![choice("", "全部分组")], window, cx);
-        let archive = choices(
-            vec![
-                choice("", "跟随当前视图"),
-                choice("active", "未归档"),
-                choice("archived", "已归档"),
-                choice("both", "全部状态"),
-            ],
-            window,
-            cx,
-        );
-        let history = choices(
-            vec![
-                choice("", "全部时间"),
-                choice("today", "今天"),
-                choice("week", "最近 7 天"),
-                choice("month", "最近 30 天"),
-                choice("never", "从未打开"),
-            ],
-            window,
-            cx,
-        );
-        let sort = choices(
-            vec![
-                choice("name", "账号名称"),
-                choice("domain", "邮箱域名"),
-                choice("recent", "最近打开"),
-                choice("manual", "手动排序"),
-            ],
-            window,
-            cx,
-        );
-        sort.update(cx, |state, cx| {
-            state.set_selected_value(&stored_sort, window, cx)
-        });
         let move_group = choices(vec![choice("", UNGROUPED)], window, cx);
-        for input in [&search, &name, &email] {
-            cx.subscribe_in(input, window, |home, _, event, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    home.apply_filters(true, cx);
-                }
-            })
-            .detach();
-        }
-        for field in [&domain, &archive, &history] {
-            cx.subscribe_in(
-                field,
-                window,
-                |home, _, _: &SelectEvent<SearchableVec<Choice>>, _, cx| {
-                    home.apply_filters(true, cx)
-                },
-            )
-            .detach();
-        }
         cx.subscribe_in(
-            &group_filter,
+            &move_group,
             window,
-            |home, _, _: &SelectEvent<SearchableVec<Choice>>, _, cx| {
-                if matches!(home.scope, Scope::Group(_) | Scope::Ungrouped) {
-                    home.scope = Scope::All;
-                }
+            |_, _, _: &SelectEvent<SearchableVec<Choice>>, _, cx| cx.notify(),
+        )
+        .detach();
+        cx.subscribe_in(&search, window, |home, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
                 home.apply_filters(true, cx);
-            },
-        )
-        .detach();
-        cx.subscribe_in(
-            &sort,
-            window,
-            |home, _, event: &SelectEvent<SearchableVec<Choice>>, _, cx| {
-                let SelectEvent::Confirm(value) = event;
-                let value = value.as_deref().unwrap_or("name");
-                home.table.update(cx, |table, cx| {
-                    let delegate = table.delegate_mut();
-                    delegate.sort = SortMode::from_preference(value);
-                    delegate.descending = value == "recent";
-                    delegate.sort_visible();
-                    cx.notify();
-                });
-                if let Err(error) = home.backend.save_account_sort_mode(value) {
-                    home.error = Some(error);
-                }
-                cx.notify();
-            },
-        )
-        .detach();
-        cx.subscribe_in(
-            &table,
-            window,
-            |home, table, event: &TableEvent, window, cx| {
-                if let TableEvent::DoubleClickedRow(row) | TableEvent::DoubleClickedCell(row, _) =
-                    event
-                {
-                    let id = table
-                        .read(cx)
-                        .delegate()
-                        .visible_account(*row)
-                        .map(|(_, account)| account)
-                        .filter(|account| account.available && !account.archived)
-                        .map(|account| account.id.clone());
-                    if let Some(id) = id {
-                        home.operate("open", vec![id], None, window, cx);
-                    }
-                }
-            },
-        )
+            }
+        })
         .detach();
         cx.observe(&selection, |_, _, cx| cx.notify()).detach();
 
         let mut home = Self {
             backend,
             search,
-            name,
-            email,
             group_name,
+            group_query,
             table,
             selection,
-            scope: Scope::All,
-            domain,
-            group_filter,
-            archive,
-            history,
-            sort,
+            view,
+            controls,
             move_group,
-            advanced: false,
             choices_dirty: true,
             form: None,
             status: None,
-            error: None,
+            tracked_job: None,
+            job_feedback: None,
+            error: view_error,
             scan_error: None,
             loading: true,
             busy: false,
@@ -539,6 +572,22 @@ impl AccountHome {
     }
 
     pub(crate) fn update_state(&mut self, state: Value, cx: &mut Context<Self>) {
+        let job_feedback = self.tracked_job.as_ref().and_then(|id| {
+            state["jobs"]
+                .as_array()?
+                .iter()
+                .find(|job| job["id"] == id.as_str())
+                .map(|job| {
+                    format!(
+                        "打开 Chrome · {} · {}/{}",
+                        crate::jobs::job_status(job),
+                        job["completed"].as_u64().unwrap_or(0),
+                        job["total"].as_u64().unwrap_or(0)
+                    )
+                })
+        });
+        let job_changed = job_feedback != self.job_feedback;
+        self.job_feedback = job_feedback;
         let scan_error = state["scanError"].as_str().map(str::to_owned);
         let data = match Accounts::from_state(&state) {
             Ok(data) => data,
@@ -551,18 +600,16 @@ impl AccountHome {
         };
         let previous = &self.table.read(cx).delegate().data;
         let reload = previous.as_ref() != &data;
-        let notify = self.loading || scan_error != self.scan_error;
+        let notify = self.loading || scan_error != self.scan_error || job_changed;
         self.loading = false;
         self.scan_error = scan_error;
         if reload {
-            self.choices_dirty |=
-                previous.groups != data.groups || previous.domains() != data.domains();
-            if matches!(&self.scope, Scope::Group(id) if !data.groups.iter().any(|group| group.id == *id))
-            {
-                self.scope = Scope::All;
-            }
+            self.choices_dirty |= previous.groups != data.groups;
+            let data = Arc::new(data);
             self.table
-                .update(cx, |table, _| table.delegate_mut().data = Arc::new(data));
+                .update(cx, |table, _| table.delegate_mut().data = data.clone());
+            self.controls
+                .update(cx, |controls, cx| controls.set_accounts(data, cx));
             self.apply_filters(false, cx);
         } else if notify {
             cx.notify();
@@ -570,18 +617,10 @@ impl AccountHome {
     }
 
     fn apply_filters(&mut self, reset: bool, cx: &mut Context<Self>) {
-        let filters = Filters {
-            query: self.search.read(cx).value().trim().to_lowercase(),
-            name: self.name.read(cx).value().trim().to_lowercase(),
-            email: self.email.read(cx).value().trim().to_lowercase(),
-            domain: chosen(&self.domain, cx),
-            group: chosen(&self.group_filter, cx),
-            archive: chosen(&self.archive, cx),
-            history: chosen(&self.history, cx),
-        };
+        let query = self.search.read(cx).value().to_string();
         self.table.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
-            delegate.filter(&self.scope, &filters);
+            delegate.filter(&self.view, &query);
             delegate.selection.update(cx, |selection, cx| {
                 if reset {
                     selection.clear();
@@ -606,38 +645,38 @@ impl AccountHome {
         cx.notify();
     }
 
+    fn apply_view_change(&mut self, view: AccountView, reset: bool, cx: &mut Context<Self>) {
+        self.view = view;
+        let mut saved = self.view.clone();
+        saved.filters.retain(FilterRule::is_active);
+        self.error = serde_json::to_value(&saved)
+            .map_err(|error| error.to_string())
+            .and_then(|value| self.backend.save_account_view(&value))
+            .err();
+        self.apply_filters(reset, cx);
+    }
+
+    fn set_view(&mut self, view: AccountView, reset: bool, cx: &mut Context<Self>) {
+        self.controls
+            .update(cx, |controls, cx| controls.set_view(view.clone(), cx));
+        self.apply_view_change(view, reset, cx);
+    }
+
     fn update_choices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.choices_dirty {
             return;
         }
         self.choices_dirty = false;
         let data = self.table.read(cx).delegate().data.clone();
-        let mut domains = vec![choice("", "全部域名"), choice(NO_DOMAIN, "无邮箱域名")];
-        domains.extend(
-            data.domains()
-                .into_iter()
-                .map(|domain| choice(domain, domain.to_owned())),
-        );
-        self.domain.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(domains), window, cx)
-        });
-        let group_items = || {
+        let mut targets = vec![choice("", UNGROUPED)];
+        targets.extend(
             data.groups
                 .iter()
-                .map(|group| choice(&group.id, group.name.clone()))
-                .collect::<Vec<_>>()
-        };
-        let mut groups = vec![choice("", "全部分组"), choice("__ungrouped", UNGROUPED)];
-        groups.extend(group_items());
-        self.group_filter.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(groups), window, cx)
-        });
-        let mut targets = vec![choice("", UNGROUPED)];
-        targets.extend(group_items());
+                .map(|group| choice(&group.id, group.name.clone())),
+        );
         self.move_group.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(targets), window, cx)
         });
-        self.apply_filters(false, cx);
     }
 
     fn request(
@@ -653,8 +692,11 @@ impl AccountHome {
         self.busy = true;
         self.error = None;
         self.status = None;
+        self.tracked_job = None;
+        self.job_feedback = None;
         let backend = self.backend.clone();
         let scan = request["type"] == "scan";
+        let groups = request["type"] == "saveGroup" || request["type"] == "removeGroup";
         let keep_form = request["type"] == "openProfile";
         let keep_selection = request["type"] == "reorderAccounts" || request["action"] == "open";
         let launches = request["action"] == "open";
@@ -682,6 +724,8 @@ impl AccountHome {
                                     .unwrap_or_default(),
                                 unknown: result["unknown"].as_u64().unwrap_or(0),
                             });
+                        } else if groups {
+                            home.form = Some(Form::Groups);
                         } else if !keep_form {
                             home.form = None;
                         }
@@ -691,13 +735,17 @@ impl AccountHome {
                                 cx.notify();
                             });
                         }
+                        if launches {
+                            home.tracked_job = result["jobId"].as_str().map(str::to_owned);
+                            home.job_feedback = None;
+                        }
                         home.status = Some(
                             result["message"]
                                 .as_str()
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| {
                                     if launches && result["jobId"].is_string() {
-                                        "打开任务已提交，请在任务队列查看进度".into()
+                                        "打开任务已提交".into()
                                     } else {
                                         message.into()
                                     }
@@ -752,16 +800,6 @@ impl AccountHome {
             .collect()
     }
 
-    fn set_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
-        self.scope = scope;
-        for field in [&self.group_filter, &self.archive] {
-            field.update(cx, |state, cx| {
-                state.set_selected_index(Some(IndexPath::new(0)), window, cx)
-            });
-        }
-        self.apply_filters(true, cx);
-    }
-
     fn edit_group(&mut self, group: Option<Group>, window: &mut Window, cx: &mut Context<Self>) {
         self.group_name.update(cx, |state, cx| {
             state.set_value(
@@ -774,6 +812,7 @@ impl AccountHome {
             id: group.as_ref().map(|group| group.id.clone()),
             color: group.map_or_else(|| "#2563eb".into(), |group| group.color),
         });
+        self.group_name.read(cx).focus_handle(cx).focus(window, cx);
         self.error = None;
         cx.notify();
     }
@@ -782,7 +821,7 @@ impl AccountHome {
         let selected = self.selected(cx, |_| true);
         let [id] = selected.as_slice() else { return };
         let table = self.table.read(cx).delegate();
-        if let Some(ids) = reordered_ids(&table.data, &table.indices, id, direction) {
+        if let Some(ids) = reordered_ids(&table.data, &table.reorder_scope(id), id, direction) {
             self.request(
                 json!({"type":"reorderAccounts","ids":ids}),
                 "账号顺序已保存",
@@ -827,14 +866,230 @@ impl AccountHome {
             .border_color(cx.theme().border);
         let close = Button::new("account-close-form")
             .small()
-            .label("取消")
+            .label(
+                if matches!(
+                    self.form,
+                    Some(Form::Groups | Form::Scan { .. } | Form::Details(_))
+                ) {
+                    "关闭"
+                } else {
+                    "返回"
+                },
+            )
             .disabled(self.busy)
             .on_click(cx.listener(|home, _, _, cx| {
-                home.form = None;
+                home.form = if matches!(home.form, Some(Form::Group { .. } | Form::Delete(_))) {
+                    Some(Form::Groups)
+                } else {
+                    None
+                };
                 home.error = None;
                 cx.notify();
             }));
         match self.form.as_ref() {
+            Some(Form::Groups) => {
+                let data = self.table.read(cx).delegate().data.clone();
+                let counts = group_counts(&data, true);
+                let needle = self.group_query.read(cx).value().trim().to_lowercase();
+                let mut groups: Vec<_> = data
+                    .groups
+                    .iter()
+                    .filter(|group| group.name.to_lowercase().contains(&needle))
+                    .collect();
+                groups.sort_by_cached_key(|group| group.name.to_lowercase());
+                form = form
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().font_semibold().child("分组管理"))
+                            .child(close),
+                    )
+                    .child(
+                        Button::new("create-account-group")
+                            .primary()
+                            .small()
+                            .label("新建分组")
+                            .on_click(
+                                cx.listener(|home, _, window, cx| {
+                                    home.edit_group(None, window, cx)
+                                }),
+                            ),
+                    )
+                    .child(
+                        div().h(px(34.)).flex_none().child(
+                            Input::new(&self.group_query)
+                                .small()
+                                .aria_label("查找分组名称"),
+                        ),
+                    )
+                    .when(needle.is_empty(), |form| {
+                        form.child(div().text_sm().child(format!(
+                            "未分组 · {} 个账号",
+                            counts.get(&None).copied().unwrap_or(0)
+                        )))
+                    })
+                    .when(groups.is_empty() && !needle.is_empty(), |form| {
+                        form.child("没有匹配的分组")
+                    })
+                    .children(groups.into_iter().map(|group| {
+                        let view = group.id.clone();
+                        let rename = group.clone();
+                        let remove = group.clone();
+                        let count = counts.get(&Some(group.id.as_str())).copied().unwrap_or(0);
+                        div()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_medium()
+                                    .child(format!("{} · {count} 个账号", group.name)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "view-group-{}",
+                                            group.id
+                                        )))
+                                        .small()
+                                        .label("筛选该组")
+                                        .on_click(
+                                            cx.listener(move |home, _, _, cx| {
+                                                let mut config = home.view.clone();
+                                                config.filter_mode = FilterMode::All;
+                                                config.filters = vec![FilterRule {
+                                                    field: FilterField::Group,
+                                                    op: FilterOp::Equals,
+                                                    value: view.clone(),
+                                                }];
+                                                home.form = None;
+                                                home.set_view(config, true, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "edit-group-{}",
+                                            group.id
+                                        )))
+                                        .small()
+                                        .label("编辑")
+                                        .on_click(
+                                            cx.listener(move |home, _, window, cx| {
+                                                home.edit_group(Some(rename.clone()), window, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "delete-group-{}",
+                                            group.id
+                                        )))
+                                        .small()
+                                        .label("删除")
+                                        .on_click(
+                                            cx.listener(move |home, _, _, cx| {
+                                                home.form = Some(Form::Delete(remove.clone()));
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            )
+                    }));
+            }
+            Some(Form::Details(id)) => {
+                form = form.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().font_semibold().child("账号详情"))
+                        .child(close),
+                );
+                if let Some(account) = self
+                    .table
+                    .read(cx)
+                    .delegate()
+                    .data
+                    .rows
+                    .iter()
+                    .find(|row| row.id == *id)
+                {
+                    let recent = account
+                        .last_opened
+                        .and_then(|time| Local.timestamp_opt(time, 0).single())
+                        .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_else(|| "从未打开".into());
+                    let fields = [
+                        ("账号", account.name.clone()),
+                        ("邮箱", account.email.clone()),
+                        ("分组", account.group.clone()),
+                        ("Chrome Profile", account.profile.clone()),
+                        ("环境", account.environment.clone()),
+                        ("环境状态", account.environment_status.label().into()),
+                        ("数据目录", account.data_dir.clone()),
+                        ("最近打开", recent),
+                    ];
+                    for (label, value) in fields {
+                        let copy = value.clone();
+                        form = form.child(
+                            div()
+                                .py_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(label),
+                                        )
+                                        .when(
+                                            (label == "邮箱" || label == "数据目录")
+                                                && !value.is_empty(),
+                                            |line| {
+                                                line.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "copy-account-field-{label}"
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("复制")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            gpui_kit::ClipboardItem::new_string(
+                                                                copy.clone(),
+                                                            ),
+                                                        )
+                                                    }),
+                                                )
+                                            },
+                                        ),
+                                )
+                                .child(div().text_sm().child(if value.is_empty() {
+                                    "—".into()
+                                } else {
+                                    value
+                                })),
+                        );
+                    }
+                } else {
+                    form = form.child("当前账号已不在列表中");
+                }
+            }
             Some(Form::Group { id, color }) => {
                 let id = id.clone();
                 let shade = color.clone();
@@ -862,16 +1117,27 @@ impl AccountHome {
                                     cx.notify();
                                     return;
                                 }
+                                if name == UNGROUPED || home.table.read(cx).delegate().data.groups.iter().any(|group| {
+                                    Some(&group.id) != id.as_ref() && group.name.trim().to_lowercase() == name.to_lowercase()
+                                }) {
+                                    home.error = Some("该分组名称已存在，请使用其他名称".into());
+                                    cx.notify();
+                                    return;
+                                }
                                 home.request(json!({"type":"saveGroup","group":{"id": id.as_deref().unwrap_or(""),"name":name,"color":shade}}), "分组已保存", window, cx);
                             })),
                     ));
             }
             Some(Form::Delete(group)) => {
                 let id = group.id.clone();
+                let count = group_counts(&self.table.read(cx).delegate().data, true)
+                    .get(&Some(group.id.as_str()))
+                    .copied()
+                    .unwrap_or(0);
                 form = form
                     .child(format!(
-                        "删除「{}」后，其中的账号和环境将移到未分组。",
-                        group.name
+                        "删除「{}」后，其中 {count} 个账号及关联环境将移到未分组。",
+                        group.name,
                     ))
                     .child(
                         div().flex().gap_2().child(close).child(
@@ -895,16 +1161,29 @@ impl AccountHome {
                 let ids = ids.clone();
                 form = form
                     .child(format!("移动 {} 个账号", ids.len()))
-                    .child(Select::new(&self.move_group).accessibility_label("目标分组"))
+                    .child(
+                        Select::new(&self.move_group)
+                            .accessibility_label("目标分组")
+                            .placeholder("请选择目标分组"),
+                    )
                     .child(
                         div().flex().gap_2().child(close).child(
                             Button::new("account-confirm-move")
                                 .primary()
                                 .small()
                                 .label("移动")
-                                .disabled(self.busy)
+                                .disabled(
+                                    self.busy
+                                        || self.move_group.read(cx).selected_value().is_none(),
+                                )
                                 .on_click(cx.listener(move |home, _, window, cx| {
-                                    let group = chosen(&home.move_group, cx);
+                                    let Some(group) =
+                                        home.move_group.read(cx).selected_value().cloned()
+                                    else {
+                                        home.error = Some("请选择目标分组".into());
+                                        cx.notify();
+                                        return;
+                                    };
                                     home.operate(
                                         "move",
                                         ids.clone(),
@@ -985,45 +1264,56 @@ impl AccountHome {
 impl Render for AccountHome {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_choices(window, cx);
+        let width = f32::from(window.viewport_size().width);
+        let rail = crate::shell::sidebar_width(width);
+        let expanded = width >= 1140.;
+        let extra_width = if expanded { 260. } else { 0. };
+        let name_width = (width - rail - 32. - 38. - 104. - 106. - 80. - 16. - extra_width)
+            .max(170.)
+            .floor();
+        if self.table.read(cx).delegate().name_width != name_width
+            || self.table.read(cx).delegate().expanded != expanded
+        {
+            self.table.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                delegate.columns = account_columns(name_width, expanded);
+                delegate.name_width = name_width;
+                delegate.expanded = expanded;
+                table.refresh(cx);
+            });
+        }
         let table = self.table.read(cx).delegate();
-        let data = table.data.clone();
         let visible = table.indices.len();
-        let manually = matches!(table.sort, SortMode::Manual);
-        let descending = table.descending;
-        let selected = self.selection.read(cx).len();
+        let matched = table.matched_count;
+        let total = table.data.rows.len();
+        let has_rows = !table.rows.is_empty();
+        let manually = self.view.is_manual();
+        let selection = self.selection.read(cx);
+        let selected = selection.len();
+        let manual_scope = if manually && selected == 1 {
+            table.reorder_scope(selection.iter().next().unwrap())
+        } else {
+            Vec::new()
+        };
+        let manual_position = manual_scope
+            .iter()
+            .position(|index| selection.contains(&table.data.rows[*index].id));
+        let manual_count = manual_scope.len();
         let active = self.selected(cx, |row| !row.archived);
         let openable = self.selected(cx, |row| !row.archived && row.available);
         let archived = self.selected(cx, |row| row.archived);
         let compact = cx.try_global::<CompactView>().is_some_and(|mode| mode.0);
-        let active_count = data.rows.iter().filter(|row| !row.archived).count();
-        let group = match &self.scope {
-            Scope::Group(id) => data.groups.iter().find(|group| group.id == *id).cloned(),
-            _ => None,
-        };
-        let title = match self.scope {
-            Scope::All => "全部账号",
-            Scope::Ungrouped => UNGROUPED,
-            Scope::Archived => "已归档",
-            Scope::Group(_) => group.as_ref().map_or("分组", |group| group.name.as_str()),
-        }
-        .to_owned();
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
-        let tag = |text: String| div().text_color(muted).text_size(px(12.)).child(text);
-        let scope_button =
-            |index: usize, label: String, count: usize, scope: Scope, cx: &mut Context<Self>| {
-                Button::new(("account-scope", index))
-                    .small()
-                    .label(format!("{label}  {count}"))
-                    .when(self.scope == scope, |button| button.primary())
-                    .on_click(cx.listener(move |home, _, window, cx| {
-                        home.set_scope(scope.clone(), window, cx)
-                    }))
-            };
+        let surface = cx.theme().background;
+        let highlighted = cx.theme().secondary;
+        let filtered = self.view.filters.iter().any(FilterRule::is_active)
+            || !self.search.read(cx).value().trim().is_empty();
 
         div()
             .id("account-home")
+            .relative()
             .size_full()
             .min_h_0()
             .min_w_0()
@@ -1032,183 +1322,91 @@ impl Render for AccountHome {
             .gap_2()
             .p_4()
             .on_key_down(cx.listener(|home, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.modifiers.control && event.keystroke.key == "k" {
+                if event.keystroke.key == "escape" && home.form.is_some() && !home.busy {
+                    home.form = None;
+                    home.error = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if event.keystroke.modifiers.control
+                    && event.keystroke.key == "k"
+                    && home.form.is_none()
+                {
                     home.search.read(cx).focus_handle(cx).focus(window, cx);
                     cx.stop_propagation();
                 }
             }))
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap_2()
+                    .child(div().text_size(px(23.)).font_semibold().child("账号管理"))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .child(div().text_size(px(24.)).font_semibold().child(title))
-                            .child(tag(if self.loading {
-                                "正在读取账号…".into()
-                            } else {
-                                format!("{visible} 个账号")
-                            })),
-                    )
-                    .child(
-                        div().w(px(310.)).max_w_full().child(
-                            Input::new(&self.search)
-                                .accessibility_id("account-search")
-                                .aria_label("搜索账号")
-                                .prefix(Icon::new(IconName::Search).small()),
-                        ),
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("account-manage-groups")
+                                    .small()
+                                    .label("分组管理")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|home, _, window, cx| {
+                                        home.form = Some(Form::Groups);
+                                        home.error = None;
+                                        home.group_query
+                                            .read(cx)
+                                            .focus_handle(cx)
+                                            .focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("account-scan")
+                                    .small()
+                                    .primary()
+                                    .label("扫描 Chrome")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|home, _, window, cx| {
+                                        home.request(
+                                            json!({"type":"scan"}),
+                                            "扫描已完成",
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
                     ),
             )
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(scope_button(
-                        0,
-                        "全部账号".into(),
-                        active_count,
-                        Scope::All,
-                        cx,
-                    ))
-                    .child(scope_button(
-                        1,
-                        UNGROUPED.into(),
-                        data.rows
-                            .iter()
-                            .filter(|row| !row.archived && row.group_id.is_none())
-                            .count(),
-                        Scope::Ungrouped,
-                        cx,
-                    ))
-                    .child(scope_button(
-                        2,
-                        "已归档".into(),
-                        data.rows.len() - active_count,
-                        Scope::Archived,
-                        cx,
-                    ))
-                    .children(data.groups.iter().enumerate().map(|(index, group)| {
-                        scope_button(
-                            index + 3,
-                            group.name.clone(),
-                            data.rows
-                                .iter()
-                                .filter(|row| {
-                                    !row.archived && row.group_id.as_ref() == Some(&group.id)
-                                })
-                                .count(),
-                            Scope::Group(group.id.clone()),
-                            cx,
-                        )
-                    })),
-            )
-            .child(
-                div()
+                    .id("account-view-toolbar")
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .flex_wrap()
                     .gap_2()
+                    .child(self.controls.clone())
+                    .child(div().flex_1())
                     .child(
-                        Button::new("account-scan")
-                            .small()
-                            .label("扫描 Chrome")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|home, _, window, cx| {
-                                home.request(json!({"type":"scan"}), "扫描已完成", window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("account-new-group")
-                            .small()
-                            .label("新建分组")
-                            .disabled(self.busy)
-                            .on_click(
-                                cx.listener(|home, _, window, cx| {
-                                    home.edit_group(None, window, cx)
-                                }),
-                            ),
-                    )
-                    .when_some(group, |bar, group| {
-                        let edit = group.clone();
-                        bar.child(
-                            Button::new("account-edit-group")
+                        div().min_w(px(155.)).max_w(px(320.)).flex_1().child(
+                            Input::new(&self.search)
                                 .small()
-                                .label("编辑当前分组")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(move |home, _, window, cx| {
-                                    home.edit_group(Some(edit.clone()), window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("account-delete-group")
-                                .small()
-                                .label("删除当前分组")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(move |home, _, _, cx| {
-                                    home.form = Some(Form::Delete(group.clone()));
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Select::new(&self.domain)
-                            .small()
-                            .w(px(150.))
-                            .accessibility_label("邮箱域名"),
-                    )
-                    .child(
-                        Select::new(&self.sort)
-                            .small()
-                            .w(px(130.))
-                            .accessibility_label("账号排序"),
-                    )
-                    .child(
-                        Button::new("account-sort-direction")
-                            .small()
-                            .disabled(manually)
-                            .label(if descending { "降序" } else { "升序" })
-                            .on_click(cx.listener(|home, _, _, cx| {
-                                home.table.update(cx, |table, cx| {
-                                    let delegate = table.delegate_mut();
-                                    delegate.descending = !delegate.descending;
-                                    delegate.sort_visible();
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("account-advanced")
-                            .small()
-                            .label(if self.advanced {
-                                "收起筛选"
-                            } else {
-                                "高级筛选"
-                            })
-                            .on_click(cx.listener(|home, _, _, cx| {
-                                home.advanced = !home.advanced;
-                                cx.notify();
-                            })),
+                                .cleanable(true)
+                                .accessibility_id("account-search")
+                                .aria_label("搜索账号")
+                                .prefix(Icon::new(IconName::Search).small()),
+                        ),
                     )
                     .child(
                         Button::new("account-density")
+                            .ghost()
                             .small()
                             .label(if compact {
-                                "标准列表"
+                                "标准行高"
                             } else {
-                                "紧凑列表"
+                                "紧凑行高"
                             })
                             .disabled(self.busy)
                             .on_click(
@@ -1216,162 +1414,106 @@ impl Render for AccountHome {
                             ),
                     ),
             )
-            .when(self.advanced, |page| {
+            .when(selected > 0, |page| {
                 page.child(
                     div()
+                        .flex_none()
                         .flex()
                         .flex_wrap()
-                        .gap_2()
-                        .p_2()
-                        .border_1()
-                        .border_color(border)
-                        .rounded_md()
-                        .child(
-                            Input::new(&self.name)
-                                .small()
-                                .w(px(148.))
-                                .aria_label("账号名称关键词"),
-                        )
-                        .child(
-                            Input::new(&self.email)
-                                .small()
-                                .w(px(148.))
-                                .aria_label("邮箱关键词"),
-                        )
-                        .child(
-                            Select::new(&self.group_filter)
-                                .small()
-                                .w(px(122.))
-                                .accessibility_label("按分组筛选"),
-                        )
-                        .child(
-                            Select::new(&self.archive)
-                                .small()
-                                .w(px(132.))
-                                .accessibility_label("归档状态")
-                                .disabled(self.scope == Scope::Archived),
-                        )
-                        .child(
-                            Select::new(&self.history)
-                                .small()
-                                .w(px(124.))
-                                .accessibility_label("最近打开"),
-                        )
-                        .child(
-                            Button::new("account-clear-filters")
-                                .small()
-                                .label("清除筛选")
-                                .on_click(cx.listener(|home, _, window, cx| {
-                                    for input in [&home.name, &home.email] {
-                                        input.update(cx, |state, cx| {
-                                            state.set_value("", window, cx)
-                                        });
-                                    }
-                                    for field in [
-                                        &home.domain,
-                                        &home.group_filter,
-                                        &home.archive,
-                                        &home.history,
-                                    ] {
-                                        field.update(cx, |state, cx| {
-                                            state.set_selected_index(
-                                                Some(IndexPath::new(0)),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }
-                                    home.apply_filters(true, cx);
-                                })),
-                        ),
-                )
-            })
-            .when(self.form.is_some(), |page| page.child(self.render_form(cx)))
-            .when(selected > 0 || manually, |page| {
-                page.child(
-                    div()
-                        .flex()
                         .items_center()
-                        .flex_wrap()
                         .gap_2()
+                        .rounded_md()
+                        .bg(highlighted)
                         .px_2()
                         .py_1()
-                        .border_1()
-                        .border_color(border)
-                        .rounded_md()
-                        .child(tag(format!("已选择 {selected} 项")))
                         .child(
-                            Button::new("account-open-selected")
-                                .primary()
-                                .small()
-                                .label("打开所选账号")
-                                .disabled(self.busy || openable.is_empty())
-                                .on_click(cx.listener(move |home, _, window, cx| {
-                                    home.operate("open", openable.clone(), None, window, cx)
-                                })),
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .child(format!("已选 {selected} 项")),
                         )
-                        .child(
-                            Button::new("account-move-selected")
-                                .small()
-                                .label("移动分组")
-                                .disabled(self.busy || active.is_empty())
-                                .on_click(cx.listener(|home, _, window, cx| {
-                                    let ids = home.selected(cx, |row| !row.archived);
-                                    home.move_group.update(cx, |state, cx| {
-                                        state.set_selected_index(
-                                            Some(IndexPath::new(0)),
-                                            window,
-                                            cx,
-                                        )
-                                    });
-                                    home.form = Some(Form::Move(ids));
-                                    home.error = None;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("account-archive-selected")
-                                .small()
-                                .label("归档选中")
-                                .disabled(self.busy || active.is_empty())
-                                .on_click(cx.listener(move |home, _, window, cx| {
-                                    home.operate("archive", active.clone(), None, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("account-restore-selected")
-                                .small()
-                                .label("恢复选中")
-                                .disabled(self.busy || archived.is_empty())
-                                .on_click(cx.listener(move |home, _, window, cx| {
-                                    home.operate("restore", archived.clone(), None, window, cx)
-                                })),
-                        )
-                        .when(manually, |bar| {
+                        .when(!openable.is_empty(), |bar| {
                             bar.child(
-                                Button::new("account-move-up")
+                                Button::new("account-open-selected")
+                                    .primary()
                                     .small()
-                                    .label("上移")
-                                    .disabled(self.busy || selected != 1)
-                                    .on_click(cx.listener(|home, _, window, cx| {
-                                        home.reorder(-1, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("account-move-down")
-                                    .small()
-                                    .label("下移")
-                                    .disabled(self.busy || selected != 1)
-                                    .on_click(cx.listener(|home, _, window, cx| {
-                                        home.reorder(1, window, cx)
+                                    .label(if openable.len() == selected {
+                                        "批量打开".into()
+                                    } else {
+                                        format!("打开 {} 个可用账号", openable.len())
+                                    })
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |home, _, window, cx| {
+                                        home.operate("open", openable.clone(), None, window, cx);
                                     })),
                             )
                         })
+                        .when(!active.is_empty(), |bar| {
+                            bar.child(
+                                Button::new("account-move-selected")
+                                    .small()
+                                    .label("移动分组")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|home, _, window, cx| {
+                                        let ids = home.selected(cx, |row| !row.archived);
+                                        home.move_group.update(cx, |state, cx| {
+                                            state.set_selected_index(None, window, cx)
+                                        });
+                                        home.form = Some(Form::Move(ids));
+                                        home.error = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("account-archive-selected")
+                                    .small()
+                                    .label("归档")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|home, _, window, cx| {
+                                        let ids = home.selected(cx, |row| !row.archived);
+                                        home.operate("archive", ids, None, window, cx);
+                                    })),
+                            )
+                        })
+                        .when(!archived.is_empty(), |bar| {
+                            bar.child(
+                                Button::new("account-restore-selected")
+                                    .small()
+                                    .label("恢复归档")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|home, _, window, cx| {
+                                        let ids = home.selected(cx, |row| row.archived);
+                                        home.operate("restore", ids, None, window, cx);
+                                    })),
+                            )
+                        })
+                        .when(manually && selected == 1, |bar| {
+                            bar.children([(-1, "上移"), (1, "下移")].into_iter().enumerate().map(
+                                |(index, (direction, text))| {
+                                    Button::new(("account-reorder", index))
+                                        .small()
+                                        .label(text)
+                                        .disabled(
+                                            self.busy
+                                                || manual_position
+                                                    .and_then(|position| {
+                                                        position.checked_add_signed(direction)
+                                                    })
+                                                    .is_none_or(|position| {
+                                                        position >= manual_count
+                                                    }),
+                                        )
+                                        .on_click(cx.listener(move |home, _, window, cx| {
+                                            home.reorder(direction, window, cx)
+                                        }))
+                                },
+                            ))
+                        })
                         .child(
                             Button::new("account-clear-selection")
+                                .ghost()
                                 .small()
-                                .label("清除选择")
-                                .disabled(selected == 0)
+                                .label("取消选择")
                                 .on_click(cx.listener(|home, _, _, cx| {
                                     home.selection.update(cx, |selection, cx| {
                                         selection.clear();
@@ -1387,34 +1529,131 @@ impl Render for AccountHome {
                 |page, error| {
                     page.child(
                         div()
+                            .flex_none()
                             .id("account-action-error")
                             .role(Role::Status)
                             .aria_label(error.clone())
+                            .text_sm()
                             .text_color(danger)
                             .child(error),
                     )
                 },
             )
-            .when_some(self.status.clone(), |page, status| {
+            .when_some(
+                self.job_feedback.clone().or_else(|| self.status.clone()),
+                |page, status| {
+                    page.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("account-action-status")
+                                    .role(Role::Status)
+                                    .aria_label(status.clone())
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(status),
+                            )
+                            .when_some(self.tracked_job.clone(), |line, id| {
+                                line.child(
+                                    Button::new("account-view-job")
+                                        .ghost()
+                                        .small()
+                                        .label("查看任务")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(AccountHomeEvent::ShowJob(id.clone()))
+                                        })),
+                                )
+                            }),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .when(has_rows, |area| {
+                        area.child(
+                            DataTable::new(&self.table)
+                                .with_size(px(if compact { 34. } else { 53. }))
+                                .header_row_height(px(36.))
+                                .bordered(true),
+                        )
+                    })
+                    .when(!has_rows, |area| {
+                        area.child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .border_1()
+                                .border_color(border)
+                                .rounded_md()
+                                .text_color(muted)
+                                .text_sm()
+                                .child(if self.loading {
+                                    "正在读取账号…"
+                                } else if filtered {
+                                    "没有匹配的账号，可调整或清除筛选。"
+                                } else {
+                                    "暂无账号。点击「扫描 Chrome」查找本机资料。"
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .justify_between()
+                    .text_color(muted)
+                    .text_sm()
+                    .child(if visible == matched {
+                        format!("显示 {visible} 个账号 · 共 {total} 个（含归档）")
+                    } else {
+                        format!("显示 {visible} 个账号 · {matched} 个符合条件")
+                    })
+                    .child(if self.busy {
+                        "正在处理…"
+                    } else {
+                        "Ctrl + K 搜索"
+                    }),
+            )
+            .when(self.form.is_some(), |page| {
                 page.child(
                     div()
-                        .id("account-action-status")
-                        .role(Role::Status)
-                        .aria_label(status.clone())
-                        .text_color(muted)
-                        .child(status),
+                        .id("account-sheet-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(gpui_kit::black().opacity(0.35))
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("account-sheet")
+                                .w(px(348.))
+                                .max_w_full()
+                                .h_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .bg(surface)
+                                .border_l_1()
+                                .border_color(border)
+                                .p_3()
+                                .when_some(self.error.clone(), |panel, error| {
+                                    panel.child(
+                                        div().text_color(danger).text_sm().pb_2().child(error),
+                                    )
+                                })
+                                .child(self.render_form(cx)),
+                        ),
                 )
             })
-            .when(self.busy, |page| {
-                page.child(tag("正在处理账号操作…".into()))
-            })
-            .child(
-                div().flex_1().min_h_0().min_w_0().child(
-                    DataTable::new(&self.table)
-                        .with_size(px(if compact { 30. } else { 39. }))
-                        .header_row_height(px(38.))
-                        .bordered(true),
-                ),
-            )
     }
 }

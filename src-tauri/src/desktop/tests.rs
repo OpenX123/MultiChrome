@@ -2,6 +2,51 @@ use super::*;
 
 #[cfg(feature = "native-ui")]
 #[test]
+fn native_account_view_is_optional_and_persists_separately_from_legacy_sort() {
+    let directory = tempfile::tempdir().unwrap();
+    let native = NativeDesktop::open(directory.path().to_owned()).unwrap();
+    native.save_account_sort_mode("recent:desc").unwrap();
+    assert_eq!(native.account_view().unwrap(), None);
+    let view = json!({
+        "grouping": {"field": "domain"},
+        "filters": [{"field": "name", "operator": "contains", "value": "工作"}],
+        "sorting": [{"field": "name", "direction": "asc"}],
+    });
+    native.save_account_view(&view).unwrap();
+    drop(native);
+
+    let reopened = NativeDesktop::open(directory.path().to_owned()).unwrap();
+    assert_eq!(reopened.account_view().unwrap(), Some(view.clone()));
+    assert_eq!(reopened.account_sort_mode().unwrap(), "recent:desc");
+
+    let updated = json!({"grouping": null, "filters": [], "sorting": []});
+    reopened.reserve_update().unwrap();
+    assert!(reopened.save_account_view(&updated).is_err());
+    assert_eq!(reopened.account_view().unwrap(), Some(view));
+    reopened.release_update();
+    reopened.save_account_view(&updated).unwrap();
+    assert_eq!(reopened.account_view().unwrap(), Some(updated));
+}
+
+#[cfg(feature = "native-ui")]
+#[test]
+fn native_account_sort_preferences_keep_the_field_and_direction() {
+    let directory = tempfile::tempdir().unwrap();
+    let native = NativeDesktop::open(directory.path().to_owned()).unwrap();
+    assert_eq!(native.account_sort_mode().unwrap(), "name");
+    for mode in ["domain", "recent", "manual", "name:desc", "profile:asc", "group:desc", "recent:asc"] {
+        native.save_account_sort_mode(mode).unwrap();
+        assert_eq!(native.account_sort_mode().unwrap(), mode);
+    }
+    assert!(native.save_account_sort_mode("unknown:asc").is_err());
+    assert!(native.save_account_sort_mode("manual:desc").is_err());
+    drop(native);
+    let reopened = NativeDesktop::open(directory.path().to_owned()).unwrap();
+    assert_eq!(reopened.account_sort_mode().unwrap(), "recent:asc");
+}
+
+#[cfg(feature = "native-ui")]
+#[test]
 fn update_snapshot_preserves_committed_data_and_reserves_the_backend() {
     let directory = tempfile::tempdir().unwrap();
     let native = NativeDesktop::open(directory.path().to_owned()).unwrap();

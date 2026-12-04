@@ -387,10 +387,25 @@ impl Store {
 
     #[cfg(feature = "native-ui")]
     pub(crate) fn save_account_sort_mode(&self, mode: &str) -> Result<(), String> {
-        if !matches!(mode, "name" | "domain" | "recent" | "manual") {
+        let known = match mode.split_once(':') {
+            Some((field, "asc" | "desc")) => matches!(field,
+                "name" | "email" | "domain" | "group" | "profile" | "environment" | "status" | "recent"),
+            _ => matches!(mode, "name" | "domain" | "recent" | "manual"),
+        };
+        if !known {
             return Err("未知的账号排序方式".into());
         }
         write_setting(&self.0, "gpuiAccountSort", &mode)
+    }
+
+    #[cfg(feature = "native-ui")]
+    pub(crate) fn account_view(&self) -> Result<Option<Value>, String> {
+        read_setting(&self.0, "gpuiAccountView")
+    }
+
+    #[cfg(feature = "native-ui")]
+    pub(crate) fn save_account_view(&self, view: &Value) -> Result<(), String> {
+        write_setting(&self.0, "gpuiAccountView", view)
     }
 
     pub fn config(&mut self) -> Result<Config, String> {

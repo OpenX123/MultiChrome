@@ -1,5 +1,5 @@
 use crate::{
-    accounts::AccountHome,
+    accounts::{AccountHome, AccountHomeEvent},
     backend::Backend,
     backup_page::BackupPage,
     desktop::{self, TrayAction},
@@ -9,17 +9,42 @@ use crate::{
     updater::{self, AvailableUpdate},
     workspace::WorkspacePage,
 };
+use gpui_kit::base::{Selectable, StyledExt};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Sizable, Theme, ThemeMode,
+    ActiveTheme, Disableable, Icon, IconName, Sizable, Theme, ThemeMode,
     button::{Button, ButtonVariants},
 };
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window,
-    div, prelude::*,
+    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, RenderImage,
+    Styled, Window, div, img, prelude::*, px,
 };
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tray_icon::TrayIcon;
+
+const COLLAPSED_SIDEBAR_WIDTH: f32 = 54.;
+
+pub(crate) fn sidebar_width(viewport: f32) -> f32 {
+    if viewport < 1000. {
+        COLLAPSED_SIDEBAR_WIDTH
+    } else {
+        178.
+    }
+}
+
+fn load_brand_icon() -> Option<Arc<RenderImage>> {
+    let mut bitmap = image::load_from_memory_with_format(
+        include_bytes!("../../src-tauri/icons/icon.ico"),
+        image::ImageFormat::Ico,
+    )
+    .ok()?
+    .into_rgba8();
+    // GPUI expects BGRA frames.
+    for pixel in bitmap.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(bitmap)])))
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -46,12 +71,24 @@ impl Page {
             Self::Workspace => "工作区",
             Self::Backup => "备份与恢复",
             Self::Settings => "设置",
-            Self::Jobs => "任务队列",
+            Self::Jobs => "任务中心",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Accounts => IconName::CircleUser,
+            Self::Environments => IconName::Globe,
+            Self::Workspace => IconName::LayoutDashboard,
+            Self::Backup => IconName::HardDrive,
+            Self::Jobs => IconName::FileText,
+            Self::Settings => IconName::Settings,
         }
     }
 }
 
 pub(crate) struct Shell {
+    brand_icon: Option<Arc<RenderImage>>,
     backend: Backend,
     page: Page,
     accounts: Entity<AccountHome>,
@@ -80,6 +117,14 @@ impl Shell {
     ) -> Self {
         let accounts = cx.new(|cx| AccountHome::new(backend.clone(), window, cx));
         let jobs = cx.new(|_| JobsPage::new(backend.clone()));
+        cx.subscribe_in(&accounts, window, |shell, _, event, window, cx| {
+            let AccountHomeEvent::ShowJob(id) = event;
+            shell
+                .jobs
+                .update(cx, |page, cx| page.show_job(id.clone(), cx));
+            shell.navigate(Page::Jobs, window, cx);
+        })
+        .detach();
         let (tray, tray_error) = match tray {
             Ok((tray, events)) => {
                 cx.spawn_in(window, async move |shell, cx| {
@@ -87,7 +132,9 @@ impl Shell {
                         if shell
                             .update_in(cx, |shell, window, cx| match action {
                                 TrayAction::Show => desktop::show(window),
-                                TrayAction::Quit if matches!(shell.update, UpdateState::Installing) => {
+                                TrayAction::Quit
+                                    if matches!(shell.update, UpdateState::Installing) =>
+                                {
                                     desktop::show(window)
                                 }
                                 TrayAction::Quit => cx.quit(),
@@ -133,7 +180,9 @@ impl Shell {
         cx.spawn_in(window, async move |shell, cx| {
             loop {
                 if shell
-                    .update_in(cx, |shell, window, cx| shell.check_updates(false, window, cx))
+                    .update_in(cx, |shell, window, cx| {
+                        shell.check_updates(false, window, cx)
+                    })
                     .is_err()
                 {
                     break;
@@ -164,6 +213,7 @@ impl Shell {
         })
         .detach();
         Self {
+            brand_icon: load_brand_icon(),
             backend,
             page: Page::Accounts,
             accounts,
@@ -222,7 +272,7 @@ impl Shell {
             return;
         };
         if self.active_jobs > 0 {
-            self.update_message = Some("等待任务队列结束后即可更新".into());
+            self.update_message = Some("等待任务中心的活动任务结束后即可更新".into());
             cx.notify();
             return;
         }
@@ -371,14 +421,63 @@ impl Shell {
             Page::Jobs => self.jobs.clone().into_any_element(),
         }
     }
+
+    fn navigation_button(&self, page: Page, collapsed: bool, cx: &Context<Self>) -> Button {
+        let active_jobs = self.active_jobs;
+        let show_count = page == Page::Jobs && active_jobs > 0;
+        let label = if show_count {
+            format!("{}，{active_jobs} 项进行中", page.title())
+        } else {
+            page.title().to_owned()
+        };
+        let badge = cx.theme().sidebar_accent;
+        let badge_text = cx.theme().sidebar_accent_foreground;
+        Button::new(("desktop-page", page as usize))
+            .ghost()
+            .selected(self.page == page)
+            .h(px(36.))
+            .w_full()
+            .px_2()
+            .accessibility_label(label.clone())
+            .when(collapsed, |button| button.tooltip(label))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(collapsed, |item| item.justify_center())
+                    .child(Icon::new(page.icon()).size(px(17.)).flex_shrink_0())
+                    .when(!collapsed, |item| {
+                        item.child(div().flex_1().min_w_0().child(page.title()))
+                            .when(show_count, |item| {
+                                item.child(
+                                    div()
+                                        .bg(badge)
+                                        .text_color(badge_text)
+                                        .text_xs()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .child(active_jobs.to_string()),
+                                )
+                            })
+                    }),
+            )
+            .on_click(cx.listener(move |shell, _, window, cx| shell.navigate(page, window, cx)))
+    }
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sidebar_width = sidebar_width(window.viewport_size().width.as_f32());
+        let collapsed = sidebar_width == COLLAPSED_SIDEBAR_WIDTH;
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
+        let sidebar = cx.theme().sidebar;
+        let sidebar_border = cx.theme().sidebar_border;
+        let sidebar_foreground = cx.theme().sidebar_foreground;
         let error = self
             .refresh_error
             .as_ref()
@@ -392,61 +491,85 @@ impl Render for Shell {
         };
         let has_update = matches!(self.update, UpdateState::Available(_));
         let update_busy = matches!(self.update, UpdateState::Checking | UpdateState::Installing);
+        let version = concat!("v", env!("CARGO_PKG_VERSION"));
         div()
             .size_full()
             .flex()
-            .flex_col()
             .bg(background)
             .text_color(foreground)
             .child(
                 div()
+                    .id("desktop-sidebar")
                     .flex()
+                    .flex_col()
                     .flex_none()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(border)
+                    .w(px(sidebar_width))
+                    .h_full()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .border_r_1()
+                    .border_color(sidebar_border)
+                    .bg(sidebar)
+                    .text_color(sidebar_foreground)
+                    .px_2()
+                    .py_3()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_1()
+                            .mb_3()
+                            .when(collapsed, |brand| brand.justify_center())
+                            .when_some(self.brand_icon.clone(), |brand, icon| {
+                                brand.child(img(icon).size(px(26.)).flex_none())
+                            })
+                            .when(!collapsed || self.brand_icon.is_none(), |brand| {
+                                brand.child(div().font_semibold().child("MultiChrome"))
+                            }),
+                    )
                     .children(
                         [
                             Page::Accounts,
                             Page::Environments,
                             Page::Workspace,
                             Page::Backup,
-                            Page::Settings,
-                            Page::Jobs,
                         ]
                         .into_iter()
-                        .enumerate()
-                        .map(|(index, page)| {
-                            let active = self.page == page;
-                            let label = if page == Page::Jobs && self.active_jobs > 0 {
-                                format!("{} ({})", page.title(), self.active_jobs)
-                            } else {
-                                page.title().into()
-                            };
-                            Button::new(("desktop-page", index))
-                                .small()
-                                .label(label)
-                                .when(active, |button| button.primary())
-                                .on_click(cx.listener(move |shell, _, window, cx| {
-                                    shell.navigate(page, window, cx)
-                                }))
-                        }),
+                        .map(|page| self.navigation_button(page, collapsed, cx)),
                     )
+                    .child(div().flex_1().min_h(px(20.)))
+                    .child(self.navigation_button(Page::Jobs, collapsed, cx))
+                    .child(self.navigation_button(Page::Settings, collapsed, cx))
                     .child(
                         div()
-                            .ml_auto()
                             .flex()
-                            .items_center()
+                            .flex_col()
                             .gap_2()
-                            .child(div().text_sm().text_color(muted).child(concat!("v", env!("CARGO_PKG_VERSION"))))
+                            .border_t_1()
+                            .border_color(border)
+                            .mt_2()
+                            .pt_2()
+                            .when(!collapsed, |footer| {
+                                footer
+                                    .child(div().px_2().text_xs().text_color(muted).child(version))
+                            })
                             .child(
                                 Button::new("desktop-update")
                                     .small()
-                                    .label(update_label)
+                                    .w_full()
+                                    .outline()
+                                    .icon(if has_update {
+                                        IconName::ArrowDown
+                                    } else {
+                                        IconName::RefreshCw
+                                    })
+                                    .accessibility_label(update_label.clone())
+                                    .when(!collapsed, |button| button.label(update_label.clone()))
+                                    .when(collapsed, |button| {
+                                        button.tooltip(format!("{update_label} · {version}"))
+                                    })
                                     .disabled(update_busy)
                                     .when(has_update, |button| button.primary())
                                     .on_click(cx.listener(move |shell, _, window, cx| {
@@ -459,26 +582,44 @@ impl Render for Shell {
                             ),
                     ),
             )
-            .when_some(self.update_message.clone(), |root, message| {
-                root.child(div().flex_none().px_4().py_2().text_color(muted).child(message))
-            })
-            .when_some(error, |root, text| {
-                root.child(
-                    div()
-                        .flex_none()
-                        .px_4()
-                        .py_2()
-                        .text_color(muted)
-                        .child(text),
-                )
-            })
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(self.current()),
+                    .when_some(self.update_message.clone(), |content, message| {
+                        content.child(
+                            div()
+                                .flex_none()
+                                .px_4()
+                                .py_2()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(message),
+                        )
+                    })
+                    .when_some(error, |content, message| {
+                        content.child(
+                            div()
+                                .flex_none()
+                                .px_4()
+                                .py_2()
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child(message),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(self.current()),
+                    ),
             )
     }
 }

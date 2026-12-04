@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account_model;
+mod account_view;
 mod accounts;
 mod backend;
 mod backup_page;
@@ -10,6 +11,7 @@ mod jobs;
 mod settings_page;
 mod shell;
 mod updater;
+mod view_controls;
 mod workspace;
 
 use backend::Backend;

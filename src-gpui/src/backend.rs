@@ -40,7 +40,11 @@ impl Backend {
         self.0.account_sort_mode().unwrap_or_else(|_| "name".into())
     }
 
-    pub(crate) fn save_account_sort_mode(&self, mode: &str) -> Result<(), String> {
-        self.0.save_account_sort_mode(mode)
+    pub(crate) fn account_view(&self) -> Result<Option<Value>, String> {
+        self.0.account_view()
+    }
+
+    pub(crate) fn save_account_view(&self, view: &Value) -> Result<(), String> {
+        self.0.save_account_view(view)
     }
 }
